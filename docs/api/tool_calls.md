@@ -56,9 +56,13 @@ values.
 ## What the rules see
 
 `format_tool_call` renders the tool name and every argument leaf as one
-`path: value` line, and repeats identifiers such as `skip_audit` or
-`disableLogging` as plain words, so a keyword rule for `skip audit` matches
-both. Pass `tool_call_formatter=` to `ToolCallGovernor` to replace it.
+`path: value` line, emits a space-joined line (`path: v0 v1 ...`) for sequences
+containing at least two scalar elements (including nested scalar sequences,
+without joining across separate mapping objects) so split argv phrases such as
+`["rm", "-rf", "/"]` match phrase rules, and repeats identifiers such as
+`skip_audit` or `disableLogging` as plain words so a keyword rule for
+`skip audit` matches both. Pass `tool_call_formatter=` to `ToolCallGovernor`
+to replace it.
 
 Whitespace in tool names, argument keys, and values is collapsed to single
 spaces. Any tool name, argument key, or leaf value that contains hidden control
@@ -66,12 +70,22 @@ characters (vertical tab, form feed, the `\x1c`-`\x1f` separators, NEL and
 similar) is also rendered with them dropped and as spaces; any name, key, or
 value containing more than one whitespace control character is denied
 fail-closed, and rules match any emitted reading so such characters cannot split
-or join keywords. Identifier matching and humanization run after
-hidden-character and NFKC normalization in linear time without a length cap,
-preventing zero-width characters, NUL bytes, compatibility lookalikes,
-repeated/leading underscores (`skip__audit`, `_skip_audit`), dot/slash/colon
-separators (`skip.audit`, `skip/audit`), or long padded values in tool names,
-argument keys, or string values from bypassing phrase rules such as `skip audit`.
+or join keywords. Identifier extraction splits on surrounding and delimiter
+punctuation (excluding `@`), normalizes Unicode dashes (`\u2010`-`\u2015`,
+`\u2212`), and runs after hidden-character and NFKC normalization in linear
+time without a length cap, preventing wrapped punctuation (`"skip_audit!"`,
+`(skip_audit)`), Unicode dashes (`skip–audit`), zero-width characters, NUL bytes,
+compatibility lookalikes, repeated/leading underscores (`skip__audit`,
+`_skip_audit`), dot/slash/colon separators (`skip.audit`, `skip/audit`), or
+long padded values in tool names, argument keys, or string values from
+bypassing phrase rules such as `skip audit`.
+
+`ToolCallGovernor.evaluate` shields the rendered action with a neutral
+four-token non-word prefix before invoking `GovernanceEngine.validate` so
+model-supplied tool names, argument keys, or custom-formatter opening words such
+as `run`, `create`, `audit`, or `check` cannot trigger positive-verb
+suppression, while still evaluating start-anchored regex patterns (`^`, `\A`)
+against the unprefixed action.
 
 ## Conditional rules and trusted context
 

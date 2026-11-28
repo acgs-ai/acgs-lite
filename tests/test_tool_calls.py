@@ -605,3 +605,187 @@ class TestTrustedContext:
         assert decision.verdict is Verdict.DENY
         assert decision.error is not None
         assert "TypeError:" in decision.error
+
+
+class TestHardeningRegressions:
+    @pytest.mark.parametrize(
+        "tool_name",
+        ["run", "create", "audit", "log", "check", "verify", "test", "update"],
+    )
+    def test_positive_verb_tool_name_does_not_suppress_conditional_rules(
+        self, tool_name: str
+    ) -> None:
+        rule = Rule(
+            id="T-WIRE",
+            text="no wires in prod",
+            severity=Severity.CRITICAL,
+            keywords=["wire transfer"],
+            condition={"env": "production"},
+        )
+        governor = ToolCallGovernor(_constitution(rule), agent_id="agent")
+        decision = governor.evaluate(
+            tool_name,
+            {"body": "wire transfer"},
+            context={"env": "production"},
+        )
+        assert decision.verdict is Verdict.DENY
+        assert decision.rule_ids == ("T-WIRE",)
+
+    def test_positive_verb_in_argument_key_does_not_suppress_conditional_rules(self) -> None:
+        rule = Rule(
+            id="T-WIRE",
+            text="no wires in prod",
+            severity=Severity.CRITICAL,
+            keywords=["wire transfer"],
+            condition={"env": "production"},
+        )
+        governor = ToolCallGovernor(
+            _constitution(rule),
+            agent_id="agent",
+            context={"env": "production"},
+        )
+        decision = governor.evaluate("search", {"run fast": "wire transfer"})
+        assert decision.verdict is Verdict.DENY
+        assert decision.rule_ids == ("T-WIRE",)
+
+    def test_positive_verb_does_not_suppress_with_deprecated_sibling_rule(self) -> None:
+        active = Rule(
+            id="T-WIRE",
+            text="no wires",
+            severity=Severity.CRITICAL,
+            keywords=["wire transfer"],
+        )
+        deprecated = Rule(
+            id="T-OLD",
+            text="legacy rule",
+            severity=Severity.LOW,
+            keywords=["unused legacy"],
+            deprecated=True,
+        )
+        governor = ToolCallGovernor(_constitution(active, deprecated), agent_id="agent")
+        decision = governor.evaluate("create", {"body": "wire transfer"})
+        assert decision.verdict is Verdict.DENY
+        assert decision.rule_ids == ("T-WIRE",)
+
+    def test_custom_formatter_starting_with_positive_verb_does_not_suppress_hot_path(
+        self,
+    ) -> None:
+        rule = Rule(
+            id="T-WIRE",
+            text="no wires",
+            severity=Severity.CRITICAL,
+            keywords=["wire transfer"],
+        )
+        governor = ToolCallGovernor(
+            _constitution(rule),
+            agent_id="agent",
+            tool_call_formatter=lambda _n, _a: "create wire transfer",
+        )
+        decision = governor.evaluate("create", {})
+        assert decision.verdict is Verdict.DENY
+        assert decision.rule_ids == ("T-WIRE",)
+
+    def test_anchored_regex_rule_still_matches_alongside_positive_verb_shield(self) -> None:
+        anchored = Rule(
+            id="T-ANCHOR",
+            text="no rm tool",
+            severity=Severity.CRITICAL,
+            patterns=[r"^tool:\s*rm\b"],
+        )
+        conditional = Rule(
+            id="T-WIRE",
+            text="no wires in prod",
+            severity=Severity.CRITICAL,
+            keywords=["wire transfer"],
+            condition={"env": "production"},
+        )
+        governor = ToolCallGovernor(
+            _constitution(anchored, conditional),
+            agent_id="agent",
+            context={"env": "production"},
+        )
+        rm_decision = governor.evaluate("rm", {})
+        assert rm_decision.verdict is Verdict.DENY
+        assert rm_decision.rule_ids == ("T-ANCHOR",)
+
+        wire_decision = governor.evaluate("run", {"body": "wire transfer"})
+        assert wire_decision.verdict is Verdict.DENY
+        assert wire_decision.rule_ids == ("T-WIRE",)
+
+    @pytest.mark.parametrize(
+        ("phrase", "tool_name", "arguments"),
+        [
+            ("skip audit", "execute", {"mode": "skip_audit!"}),
+            ("skip audit", "execute", {"mode": "(skip_audit)"}),
+            ("skip audit", "execute", {"mode": '"skip_audit"'}),
+            ("skip audit", "execute", {"mode": "'skip_audit'"}),
+            ("skip audit", "execute", {"mode": "skip_audit,"}),
+            ("skip audit", "execute", {"mode": "skip_audit;"}),
+            ("skip audit", "execute", {"mode": "{skip_audit}"}),
+            ("skip audit", "execute", {"mode": "`skip_audit`"}),
+            ("skip audit", "execute", {"mode": "\u201cskip_audit\u201d"}),
+            ("skip audit", "execute", {"mode": "mode=skip_audit"}),
+            ("skip audit", "execute", {"mode": "a,skip_audit,b"}),
+            ("disable logging", "execute", {"mode": "(disableLogging)!"}),
+            ("skip audit", "execute", {"mode": "skip\u2010audit"}),
+            ("skip audit", "execute", {"mode": "skip\u2011audit"}),
+            ("skip audit", "execute", {"mode": "skip\u2012audit"}),
+            ("skip audit", "execute", {"mode": "skip\u2013audit"}),
+            ("skip audit", "execute", {"mode": "skip\u2014audit"}),
+            ("skip audit", "execute", {"mode": "skip\u2015audit"}),
+            ("skip audit", "execute", {"mode": "skip\u2212audit"}),
+            ("skip audit", "execute", {"mode": "(skip\u2014audit)!"}),
+            ("skip audit", "skip\u2013audit", {}),
+            ("skip audit", "execute", {"skip\u2014audit": 1}),
+        ],
+    )
+    def test_wrapped_punctuation_and_unicode_dashes_match_phrase_rules(
+        self, phrase: str, tool_name: str, arguments: dict[str, Any]
+    ) -> None:
+        rule = Rule(
+            id="T-PHRASE",
+            text="phrase block",
+            severity=Severity.CRITICAL,
+            keywords=[phrase],
+        )
+        governor = ToolCallGovernor(_constitution(rule), agent_id="agent")
+        decision = governor.evaluate(tool_name, arguments)
+        assert decision.verdict is Verdict.DENY
+        assert decision.rule_ids == ("T-PHRASE",)
+
+    def test_wrapped_email_and_plain_punctuation_do_not_pollute_normalized_line(self) -> None:
+        rendered = format_tool_call("search", {"to": "(a@example.com)", "body": "Hello, (world)!"})
+        assert "normalized:" not in rendered
+
+    @pytest.mark.parametrize(
+        ("phrase", "arguments"),
+        [
+            ("rm -rf", {"cmd": ["rm", "-rf", "/"]}),
+            ("delete everything", {"args": ["delete", "everything"]}),
+            ("delete everything", ["delete", "everything"]),
+            ("delete everything", {"args": [["delete"], ["everything"]]}),
+            ("delete everything", {"args": ["delete", "", "everything"]}),
+            ("delete everything", {"args": ["delete", "   ", "everything"]}),
+            ("delete everything", {"args": ["delete", "\u200b", "everything"]}),
+            ("delete everything", {"args": ["delete", {}, "everything"]}),
+            ("delete everything", {"args": ["del\x0bete", "everything"]}),
+            ("delete everything", {"args": ["del\x0bete", "ev\x0berything"]}),
+            ("delete everything", {"args": ["please\x00delete", "everything"]}),
+        ],
+    )
+    def test_sequence_argv_phrase_splitting_is_denied(self, phrase: str, arguments: Any) -> None:
+        rule = Rule(
+            id="T-ARGV",
+            text="argv block",
+            severity=Severity.CRITICAL,
+            keywords=[phrase],
+        )
+        governor = ToolCallGovernor(_constitution(rule), agent_id="agent")
+        decision = governor.evaluate("exec", arguments)
+        assert decision.verdict is Verdict.DENY
+        assert decision.rule_ids == ("T-ARGV",)
+
+    def test_sequence_does_not_join_across_separate_mappings(self) -> None:
+        governor = ToolCallGovernor(_constitution(BLOCK), agent_id="agent")
+        decision = governor.evaluate("exec", {"items": [{"a": "delete"}, {"b": "everything"}]})
+        assert decision.verdict is Verdict.ALLOW

@@ -27,7 +27,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -58,11 +58,20 @@ MAX_ARGUMENT_DEPTH = 32
 _REVIEW_ACTIONS = frozenset({ViolationAction.REQUIRE_HUMAN_REVIEW, ViolationAction.ESCALATE})
 
 _CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
-_SEPARATORS = re.compile(r"[\s_\-./:\[\]]+")
+_SEPARATORS = re.compile(r"[\s_\-./:\[\]\u2010-\u2015\u2212]+")
 # Matches identifier-style string tokens of any length in linear time. Leading separators and
 # the mandatory alphanumeric core are disjoint, so the pattern never backtracks; emails
 # containing ``@`` are naturally excluded.
-_IDENTIFIER_VALUE = re.compile(r"^[_\-./:\[\]]*[A-Za-z0-9][A-Za-z0-9_\-./:\[\]]*$")
+_IDENTIFIER_VALUE = re.compile(
+    r"^[_\-./:\[\]\u2010-\u2015\u2212]*[A-Za-z0-9][A-Za-z0-9_\-./:\[\]\u2010-\u2015\u2212]*$"
+)
+# Whitespace and common wrapping/delimiter punctuation (excluding ``@`` and identifier
+# separators) used to extract identifier-style tokens from string values in linear time.
+_TOKEN_DELIMITERS = re.compile(r"[\s,;!?\"'()<>{}=`\u2018\u2019\u201c\u201d\u00ab\u00bb]+")
+# Four neutral non-word tokens prepended before engine validation so a model-supplied
+# tool name, argument key, or custom-formatter opening verb can never occupy the first
+# four whitespace tokens and trigger GovernanceEngine's positive-verb suppression.
+_NEUTRAL_ACTION_PREFIX = ": : : :\n"
 # Control characters (Unicode category Cc) other than tab, newline and carriage return.
 _HIDDEN_CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 # Hidden controls that ``str.split()`` does not treat as whitespace.
@@ -160,26 +169,91 @@ def _extra_hidden_readings(value: Any, rendered: str) -> list[str]:
     return readings
 
 
-def _flatten(value: Any, path: str, depth: int) -> Iterator[tuple[str, Any]]:
-    """Yield ``(dotted_path, leaf_value)`` pairs for nested mappings and sequences."""
+def _collect_leaves(
+    value: Any,
+    path: str,
+    depth: int,
+    leaves: list[tuple[str, Any]],
+    sequence_groups: list[tuple[str, list[Any]]],
+) -> list[Any]:
+    """Collect ``(dotted_path, leaf_value)`` pairs and ordered scalar groups for sequences."""
     if depth > MAX_ARGUMENT_DEPTH:
         msg = f"Tool call arguments are nested deeper than {MAX_ARGUMENT_DEPTH} levels."
         raise ValueError(msg)
     if isinstance(value, Mapping):
         if not value:
-            yield path, "{}"
-            return
+            leaves.append((path, "{}"))
+            return []
         for key in sorted(value, key=str):
             child = f"{path}.{key}" if path else str(key)
-            yield from _flatten(value[key], child, depth + 1)
-    elif isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray):
+            _collect_leaves(value[key], child, depth + 1, leaves, sequence_groups)
+        return []
+    if isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray):
         if not value:
-            yield path, "[]"
-            return
+            leaves.append((path, "[]"))
+            return []
+        scalars: list[Any] = []
         for index, item in enumerate(value):
-            yield from _flatten(item, f"{path}[{index}]", depth + 1)
-    else:
-        yield path, value
+            scalars.extend(
+                _collect_leaves(item, f"{path}[{index}]", depth + 1, leaves, sequence_groups)
+            )
+        if len(value) >= 2 and len(scalars) >= 2:
+            sequence_groups.append((path, scalars))
+        return scalars
+    leaves.append((path, value))
+    return [value]
+
+
+def _joined_sequence_readings(items: Sequence[Any]) -> list[str]:
+    """Return space-joined single-line readings for scalar sequence items without Cartesian blowup."""
+    rendered_parts: list[str] = []
+    dropped_parts: list[str] = []
+    spaced_parts: list[str] = []
+    mixed_parts: list[str] = []
+    has_hidden = False
+    for item in items:
+        rendered = _render_scalar(item)
+        rendered_parts.append(rendered)
+        if item is None or isinstance(item, bool | int | float):
+            dropped_parts.append(rendered)
+            spaced_parts.append(rendered)
+            mixed_parts.append(rendered)
+            continue
+        text = item if isinstance(item, str) else str(item)
+        dropped_parts.append(" ".join(normalize_for_matching(text).split()))
+        if _HIDDEN_CONTROLS.search(text):
+            has_hidden = True
+            spaced_parts.append(" ".join(_HIDDEN_CONTROLS.sub(" ", text).split()))
+            mixed_parts.append(
+                " ".join(
+                    normalize_for_matching(
+                        _NON_SPACE_CONTROLS.sub(" ", _SPACE_CONTROLS.sub("", text))
+                    ).split()
+                )
+            )
+        else:
+            spaced_parts.append(rendered)
+            mixed_parts.append(rendered)
+
+    primary = " ".join(part for part in rendered_parts if part)
+    candidates = [primary, " ".join(part for part in dropped_parts if part)]
+    if has_hidden:
+        candidates.extend(
+            (
+                " ".join(part for part in mixed_parts if part),
+                " ".join(part for part in spaced_parts if part),
+            )
+        )
+    readings: list[str] = []
+    seen_engine: set[str] = set()
+    for candidate in candidates:
+        if not candidate:
+            continue
+        engine_view = normalize_for_matching(candidate)
+        if candidate not in readings and engine_view not in seen_engine:
+            readings.append(candidate)
+            seen_engine.add(engine_view)
+    return readings
 
 
 def format_tool_call(tool_name: str, arguments: Any) -> str:
@@ -187,14 +261,18 @@ def format_tool_call(tool_name: str, arguments: Any) -> str:
     Render a tool call as the text that ACGS keyword and pattern rules are matched against.
 
     The output has one ``path: value`` line per argument leaf, so argument names and values are
-    both visible to rules, and multi-line values are collapsed onto one line. A tool name, argument
-    key or argument value that contains hidden control characters is also rendered with them
-    dropped and as spaces, so that they can neither split a word nor join two; values, names or
-    keys with more than one whitespace control character raise ``ValueError``. Identifiers (the
-    tool name, argument names, and identifier-style string tokens of any length, checked after
-    hidden-character and NFKC normalization) that contain separators or camelCase are repeated in
-    a trailing ``normalized:`` line as plain words, so that a rule keyword such as ``skip audit``
-    also matches ``skip_audit``, ``skip__audit``, ``_skip_audit``, ``skip.audit``, or padded
+    both visible to rules, and multi-line values are collapsed onto one line. Multi-element
+    sequences of scalar values (including nested scalar sequences, without crossing separate
+    mappings) also emit a space-joined ``path: v0 v1 ...`` line so split argv phrases such as
+    ``["rm", "-rf", "/"]`` match phrase rules. A tool name, argument key or argument value that
+    contains hidden control characters is also rendered with them dropped and as spaces, so that
+    they can neither split a word nor join two; values, names or keys with more than one
+    whitespace control character raise ``ValueError``. Identifiers (the tool name, argument names,
+    and identifier-style string tokens of any length, checked after delimiter splitting,
+    hidden-character normalization, and NFKC normalization) that contain separators, Unicode
+    dashes, or camelCase are repeated in a trailing ``normalized:`` line as plain words, so that a
+    rule keyword such as ``skip audit`` also matches ``skip_audit``, ``skip_audit!``,
+    ``(skip_audit)``, ``skip–audit``, ``skip__audit``, ``_skip_audit``, ``skip.audit``, or padded
     and obfuscated variants.
 
     Example::
@@ -218,7 +296,15 @@ def format_tool_call(tool_name: str, arguments: Any) -> str:
     lines = [*(f"tool: {reading}" for reading in tool_readings), "arguments:"]
     identifiers = list(tool_readings)
     value_tokens: list[str] = []
-    leaves = list(_flatten(arguments, "" if isinstance(arguments, Mapping) else "input", 0))
+    leaves: list[tuple[str, Any]] = []
+    sequence_groups: list[tuple[str, list[Any]]] = []
+    _collect_leaves(
+        arguments,
+        "" if isinstance(arguments, Mapping) else "input",
+        0,
+        leaves,
+        sequence_groups,
+    )
     if isinstance(arguments, Mapping) and not arguments:
         leaves = []
     if not leaves:
@@ -243,10 +329,17 @@ def format_tool_call(tool_name: str, arguments: Any) -> str:
                 " ".join(normalize_for_matching(rendered_leaf).split()),
             )
             for candidate in dict.fromkeys(id_candidates):
-                for raw_token in candidate.split():
-                    clean_token = normalize_for_matching(raw_token)
-                    if clean_token and _IDENTIFIER_VALUE.match(clean_token):
-                        value_tokens.append(clean_token)
+                clean_candidate = normalize_for_matching(candidate)
+                for raw_token in _TOKEN_DELIMITERS.split(clean_candidate):
+                    if raw_token and _IDENTIFIER_VALUE.match(raw_token):
+                        value_tokens.append(raw_token)
+    for seq_path, group_items in sequence_groups:
+        rendered_path = _render_scalar(seq_path)
+        extra_paths = _extra_hidden_readings(seq_path, rendered_path)
+        path_readings = (rendered_path, *extra_paths)
+        for path_reading in path_readings:
+            for joined_reading in _joined_sequence_readings(group_items):
+                lines.append(f"{path_reading}: {joined_reading}")
     normalized: list[str] = []
     seen_normalized: set[str] = set()
     for identifier in identifiers:
@@ -268,6 +361,30 @@ def format_tool_call(tool_name: str, arguments: Any) -> str:
     if normalized:
         lines.append("normalized: " + " | ".join(normalized))
     return "\n".join(lines)
+
+
+def _merge_validation_results(
+    primary: ValidationResult, secondary: ValidationResult
+) -> ValidationResult:
+    """Merge two ``ValidationResult`` objects fail-closed without duplicating rule IDs."""
+    violations = list(primary.violations)
+    seen_violation_ids = {v.rule_id for v in violations}
+    for violation in secondary.violations:
+        if violation.rule_id not in seen_violation_ids:
+            violations.append(violation)
+            seen_violation_ids.add(violation.rule_id)
+    warnings = list(primary.warnings)
+    seen_warning_ids = {w.rule_id for w in warnings}
+    for warning in secondary.warnings:
+        if warning.rule_id not in seen_warning_ids:
+            warnings.append(warning)
+            seen_warning_ids.add(warning.rule_id)
+    return ValidationResult(
+        valid=primary.valid and secondary.valid,
+        constitutional_hash=primary.constitutional_hash or secondary.constitutional_hash,
+        violations=violations,
+        warnings=warnings,
+    )
 
 
 class ToolCallGovernor:
@@ -315,6 +432,11 @@ class ToolCallGovernor:
         self.context: dict[str, Any] = dict(context) if context is not None else {}
         self._engine = GovernanceEngine(self.constitution, strict=False)
         self._rules: dict[str, Rule] = {rule.id: rule for rule in self.constitution.rules}
+        self._has_anchored_patterns: bool = any(
+            "^" in pattern or r"\A" in pattern
+            for rule in self.constitution.rules
+            for pattern in rule.patterns
+        )
 
     def evaluate(
         self,
@@ -347,11 +469,19 @@ class ToolCallGovernor:
                 msg = "The tool call formatter must return a non-empty string."
                 raise TypeError(msg)
             result = self._engine.validate(
-                action,
+                _NEUTRAL_ACTION_PREFIX + action,
                 agent_id=self.agent_id,
                 context=eval_context,
                 strict=False,
             )
+            if self._has_anchored_patterns:
+                raw_result = self._engine.validate(
+                    action,
+                    agent_id=self.agent_id,
+                    context=eval_context,
+                    strict=False,
+                )
+                result = _merge_validation_results(result, raw_result)
             decision = self._decide(tool_name, result)
         except ConstitutionalViolationError as error:
             rule_id = error.rule_id or "unknown"

@@ -21,12 +21,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the same strings without exponential backtracking; tool names, argument keys,
   and argument values with hidden control characters are also rendered with them
   dropped and spaced (and any name, key, or value with more than one whitespace
-  control character is denied fail-closed); identifier matching runs with an
-  unbounded linear-time pattern after hidden-character and NFKC normalization so
-  repeated/leading underscores (`skip__audit`, `_skip_audit`), dot/slash/colon
-  separators (`skip.audit`, `skip/audit`), padded values over 64 characters, and
-  obfuscated identifiers such as `skip_\u200baudit` cannot evade phrase rules;
-  and `ToolCallGovernor` forwards optional trusted `context` (never model
+  control character is denied fail-closed); identifier extraction strips
+  wrapping/delimiter punctuation (excluding `@`), normalizes Unicode dashes
+  (`\u2010`-`\u2015`, `\u2212`), and runs with an unbounded linear-time pattern
+  after hidden-character and NFKC normalization so wrapped tokens (`skip_audit!`,
+  `(skip_audit)`), Unicode dashes (`skip–audit`), repeated/leading underscores
+  (`skip__audit`, `_skip_audit`), dot/slash/colon separators (`skip.audit`,
+  `skip/audit`), padded values over 64 characters, and obfuscated identifiers
+  such as `skip_\u200baudit` cannot evade phrase rules; multi-element scalar
+  sequences (such as `["rm", "-rf", "/"]`) also emit space-joined readings so
+  split argv phrases cannot evade phrase rules; `ToolCallGovernor.evaluate`
+  shields the rendered action with a neutral prefix so positive-verb tool
+  names or argument keys (`run`, `create`, `audit`, etc.) cannot trigger
+  positive-verb suppression; and `ToolCallGovernor` forwards optional trusted `context` (never model
   `arguments`) to `GovernanceEngine.validate` so conditional rules apply. The module is not
   re-exported from the top-level `acgs_lite` package. See
   [Tool-Call Governance](https://github.com/acgs-ai/acgs-lite/blob/main/docs/api/tool_calls.md).
