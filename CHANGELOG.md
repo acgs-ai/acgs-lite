@@ -21,8 +21,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Before, both middlewares discarded the validation result, so a request that
   violated the constitution, or one that was never validated, was labelled
   `true`. Code that reads the header must treat any value other than `true` as
-  not validated. The header is not sent on skipped paths, or by the ASGI
-  middleware when `validate_responses=False`.
+  not validated.
+
+  Both middlewares now own `X-Governance-Valid` and `X-Governance-Hash`. Any
+  copy already on the response (set by the wrapped app or an upstream it
+  proxies, under any letter case) is removed. Where the middleware sets the
+  headers, the response carries exactly one of each, the middleware's own.
+  Before, the middleware appended its values after the app's, so an app-set
+  `true` was the value a first-value reader saw on a violating request. The
+  WSGI middleware also no longer modifies the header list the app passes to
+  `start_response`; it used to append to it, so an app that reused one list
+  across requests accumulated headers.
+
+  No governance header is sent at all, and any app-supplied copy is stripped,
+  in these cases:
+  - requests to a path in `skip_paths` (both middlewares);
+  - the ASGI middleware with `validate_responses=False`;
+  - ASGI scopes other than `http` (stripped from `websocket.accept` and
+    `websocket.http.response.start`; other messages pass through unchanged).
+
+  HTTP response trailers (`http.response.trailers`) are passed through
+  unchanged on every path.
+
+  When the ASGI middleware blocks a request in strict mode it raises
+  `ConstitutionalViolationError` before the app runs, so no response headers
+  are produced by the app or the middleware.
 
   `true` covers only the text that was validated, which is unchanged by this
   fix and is not always the whole body. The WSGI middleware validates the first
