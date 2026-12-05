@@ -62,6 +62,11 @@ _CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 # Word characters are letters, combining marks and numbers (Unicode categories L, M, N); every
 # other character is a word boundary. This is the ASCII-only form of that rule.
 _ASCII_NON_WORD = re.compile(r"[^A-Za-z0-9]+")
+# Identifier separators of tool names and argument key paths. The separator-only reading of a
+# name or key keeps all other punctuation, so a keyword that itself contains punctuation (such as
+# ``c++ code`` against the key ``c++_code``) still matches. It is emitted in addition to the word
+# reading, never instead of it, and is not applied to argument values.
+_NAME_SEPARATORS = re.compile(r"[\s_\-./:\[\]\u2010-\u2015\u2212]+")
 # Four neutral non-word tokens prepended before engine validation so a model-supplied
 # tool name, argument key, or custom-formatter opening verb can never occupy the first
 # four whitespace tokens and trigger GovernanceEngine's positive-verb suppression.
@@ -131,6 +136,12 @@ def _word_reading(text: str) -> str:
             chars.append(char if in_word else " ")
         spaced = "".join(chars)
     return " ".join(spaced.split()).lower()
+
+
+def _separator_reading(name: str) -> str:
+    """Return a tool name or key path with only ``_NAME_SEPARATORS`` and camelCase as word breaks."""
+    spaced = _CAMEL_BOUNDARY.sub(" ", name)
+    return " ".join(_NAME_SEPARATORS.sub(" ", spaced).split()).lower()
 
 
 def _boundaries_before_folding(text: str) -> str:
@@ -325,6 +336,7 @@ def format_tool_call(tool_name: str, arguments: Any) -> str:
     tool_readings = (rendered_tool, *extra_tools)
     lines = [*(f"tool: {reading}" for reading in tool_readings), "arguments:"]
     word_sources = list(tool_readings)
+    name_sources = list(tool_readings)
     leaves: list[tuple[str, Any]] = []
     sequence_groups: list[tuple[str, list[Any]]] = []
     _collect_leaves(
@@ -351,6 +363,7 @@ def format_tool_call(tool_name: str, arguments: Any) -> str:
             for leaf_reading in leaf_readings:
                 lines.append(f"{path_reading}: {leaf_reading}")
         word_sources.extend(path_readings)
+        name_sources.extend(path_readings)
         if isinstance(leaf, str):
             word_sources.extend((*leaf_readings, leaf))
     for seq_path, group_items in sequence_groups:
@@ -376,6 +389,12 @@ def format_tool_call(tool_name: str, arguments: Any) -> str:
             if words and words not in engine_view.lower() and words not in seen_normalized:
                 seen_normalized.add(words)
                 normalized.append(words)
+    for name in dict.fromkeys(name_sources):
+        clean_name = normalize_for_matching(name)
+        words = _separator_reading(clean_name)
+        if words and words != clean_name.lower() and words not in seen_normalized:
+            seen_normalized.add(words)
+            normalized.append(words)
     if normalized:
         lines.append("normalized: " + " | ".join(normalized))
     return "\n".join(lines)

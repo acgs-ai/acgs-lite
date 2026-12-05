@@ -7,10 +7,12 @@ Ported unchanged from the adapter packages' tests for their private
 from __future__ import annotations
 
 import logging
+import re
 import string
 import sys
 import time
 import unicodedata
+from collections.abc import Mapping
 from typing import Any
 
 import pytest
@@ -512,6 +514,144 @@ def test_punctuation_in_sequence_items_does_not_hide_a_phrase(items: list[str]) 
 def test_benign_values_are_still_allowed(arguments: dict[str, Any]) -> None:
     governor = ToolCallGovernor(_constitution(_SKIP_AUDIT), agent_id="agent")
     assert governor.evaluate("execute", arguments).verdict is Verdict.ALLOW
+
+
+_CPP_CODE = Rule(id="T-CPP", text="cpp block", severity=Severity.CRITICAL, keywords=["c++ code"])
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("c++_code", {}),
+        ("execute", {"c++_code": 1}),
+        ("execute", {"outer": {"c++_code": "x"}}),
+        ("execute", {"outer": [{"c++_code": 1}]}),
+    ],
+)
+def test_separator_reading_of_tool_names_and_keys_is_kept(
+    tool_name: str, arguments: dict[str, Any]
+) -> None:
+    # A keyword containing punctuation (``c++ code``) relies on the separator-only reading of a
+    # name or key (``c++_code`` -> ``c++ code``); the word reading alone gives ``c code``.
+    governor = ToolCallGovernor(_constitution(_CPP_CODE), agent_id="agent")
+    decision = governor.evaluate(tool_name, arguments)
+    assert decision.verdict is Verdict.DENY
+    assert decision.rule_ids == ("T-CPP",)
+
+
+# ── Frozen reference: the normalized-line readings of commit ba26964d ─────────
+# Do not update this to match the module. It pins the readings that ba26964d emitted so the
+# differential test below can check that the current formatter still exposes every one of them.
+# Only the reading logic is frozen; the leaf collection and hidden-control helpers it calls are
+# unchanged since ba26964d.
+
+_REF_DASHES = f"{chr(0x2010)}-{chr(0x2015)}{chr(0x2212)}"
+_REF_QUOTES = "".join(map(chr, (0x2018, 0x2019, 0x201C, 0x201D, 0x00AB, 0x00BB)))
+_REF_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_REF_SEPARATORS = re.compile(rf"[\s_\-./:\[\]{_REF_DASHES}]+")
+_REF_IDENTIFIER_VALUE = re.compile(
+    rf"^[_\-./:\[\]{_REF_DASHES}]*[A-Za-z0-9][A-Za-z0-9_\-./:\[\]{_REF_DASHES}]*$"
+)
+_REF_TOKEN_DELIMITERS = re.compile(rf"[\s,;!?\"'()<>{{}}=`{_REF_QUOTES}]+")
+
+
+def _ref_humanize(identifier: str) -> str:
+    spaced = _REF_CAMEL_BOUNDARY.sub(" ", identifier)
+    return " ".join(_REF_SEPARATORS.sub(" ", spaced).split()).lower()
+
+
+def _ref_normalized_phrases(tool_name: str, arguments: Any) -> list[str]:
+    from acgs_lite.engine.core import normalize_for_matching
+    from acgs_lite.tool_calls import _collect_leaves, _extra_hidden_readings, _render_scalar
+
+    rendered_tool = _render_scalar(tool_name)
+    identifiers = [rendered_tool, *_extra_hidden_readings(tool_name, rendered_tool)]
+    value_tokens: list[str] = []
+    leaves: list[tuple[str, Any]] = []
+    _collect_leaves(arguments, "" if isinstance(arguments, Mapping) else "input", 0, leaves, [])
+    if isinstance(arguments, Mapping) and not arguments:
+        leaves = []
+    for path, leaf in leaves:
+        rendered_path = _render_scalar(path)
+        identifiers.extend((rendered_path, *_extra_hidden_readings(path, rendered_path)))
+        if isinstance(leaf, str):
+            rendered_leaf = _render_scalar(leaf)
+            candidates = (
+                rendered_leaf,
+                *_extra_hidden_readings(leaf, rendered_leaf),
+                " ".join(normalize_for_matching(leaf).split()),
+                " ".join(normalize_for_matching(rendered_leaf).split()),
+            )
+            for candidate in dict.fromkeys(candidates):
+                for token in _REF_TOKEN_DELIMITERS.split(normalize_for_matching(candidate)):
+                    if token and _REF_IDENTIFIER_VALUE.match(token):
+                        value_tokens.append(token)
+    phrases: list[str] = []
+    for identifier in identifiers:
+        clean = normalize_for_matching(identifier)
+        words = _ref_humanize(clean)
+        if words and words != clean.lower():
+            phrases.append(words)
+    for token in value_tokens:
+        words = _ref_humanize(token)
+        if words and words != token.lower() and (" " in words or "_" in token):
+            phrases.append(words)
+    return phrases
+
+
+def _differential_corpus() -> list[tuple[str, Any]]:
+    dashes = [chr(code) for code in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212)]
+    bases = [
+        "skip_audit",
+        "c++_code",
+        "disableLogging",
+        "skipAuditNow",
+        "HTTPServer_v2",
+        "a.b.c",
+        "x-y/z:w",
+        "__init__",
+        "v2_0",
+        "api[0]key",
+        "node.js-runtime",
+        *(f"skip{dash}audit" for dash in dashes),
+    ]
+    shapes = [
+        shape
+        for base in bases
+        for mark in string.punctuation
+        for shape in (
+            base,
+            f"{mark}{base}",
+            f"{base}{mark}",
+            f"{mark}{base}{mark}",
+            f"x{mark}{base}",
+        )
+    ]
+    calls: list[tuple[str, Any]] = []
+    for shape in dict.fromkeys(shapes):
+        calls.extend(
+            (
+                (shape, {}),
+                ("execute", {shape: 1}),
+                ("execute", {"outer": {shape: "v"}}),
+                ("execute", {"mode": shape}),
+            )
+        )
+    return calls
+
+
+def test_readings_are_a_superset_of_the_ba26964d_readings() -> None:
+    from acgs_lite.engine.core import normalize_for_matching
+
+    corpus = _differential_corpus()
+    assert len(corpus) > 5000
+    missing = []
+    for tool_name, arguments in corpus:
+        engine_view = normalize_for_matching(format_tool_call(tool_name, arguments)).lower()
+        for phrase in _ref_normalized_phrases(tool_name, arguments):
+            if phrase not in engine_view:
+                missing.append((tool_name, arguments, phrase))
+    assert missing == [], missing[:20]
 
 
 def test_many_hostile_argument_values_are_evaluated_quickly() -> None:
