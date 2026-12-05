@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `acgs_lite.tool_calls`: a public module that evaluates one tool call against a
+  constitution. `ToolCallGovernor.evaluate(tool_name, arguments, *, context=None)`
+  returns a `GovernanceDecision` with the verdict `ALLOW`, `DENY` or `REVIEW`, and
+  is fail-closed: an `Exception` while formatting or validating gives `DENY`.
+  `format_tool_call` renders a tool call as the text the rules are matched
+  against. The code is the `_governance.py` module that the framework adapter
+  packages each carried as a private copy, moved here together with its tests,
+  so adapters can import it instead. Hardened relative to those copies: a tool
+  name, argument key, or argument value at any depth that contains a control
+  character other than tab, newline and carriage return (Unicode category Cc,
+  such as NUL, ESC, form feed or DEL) denies the call fail-closed whether or not
+  a rule matches (callers that must pass such values supply their own
+  `tool_call_formatter`); the tool
+  name, argument keys, string values and joined sequence lines are each also
+  read as plain words, in linear time and after hidden-character and NFKC
+  normalization, with letters, numbers and their attached combining marks as
+  the only word characters and every other character (whitespace, `_`, any
+  ASCII or Unicode punctuation, symbol or separator, judged both as supplied
+  and after NFKC folding) as a word boundary, so prefixed, suffixed, wrapped or
+  infix punctuation (`**skip_audit**`, `#skip_audit`, `@skip_audit`,
+  `skip+audit`, `skip | audit`, `skip–audit`), camelCase, padded values, and
+  zero-width or compatibility obfuscation cannot evade phrase rules (this
+  over-matches in the fail-closed direction: `a@example.com` also reads
+  `a example com`); multi-element scalar
+  sequences (such as `["rm", "-rf", "/"]`) also emit space-joined readings so
+  split argv phrases cannot evade phrase rules; `ToolCallGovernor.evaluate`
+  shields the rendered action with a neutral prefix so positive-verb tool
+  names or argument keys (`run`, `create`, `audit`, etc.) cannot trigger
+  positive-verb suppression; and `ToolCallGovernor` forwards optional trusted `context` (never model
+  `arguments`) to `GovernanceEngine.validate` so conditional rules apply. The module is not
+  re-exported from the top-level `acgs_lite` package. See
+  [Tool-Call Governance](https://github.com/acgs-ai/acgs-lite/blob/main/docs/api/tool_calls.md).
+
 ## [4.2.0] - 2026-11-28
 
 ### Added
