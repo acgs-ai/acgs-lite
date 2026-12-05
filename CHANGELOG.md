@@ -16,10 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `format_tool_call` renders a tool call as the text the rules are matched
   against. The code is the `_governance.py` module that the framework adapter
   packages each carried as a private copy, moved here together with its tests,
-  so adapters can import it instead. Hardened relative to those copies: tool
-  names, argument keys, and argument values with hidden control characters are
-  also rendered with them dropped and spaced (and any name, key, or value with
-  more than one whitespace control character is denied fail-closed); the tool
+  so adapters can import it instead. Hardened relative to those copies: a tool
+  name, argument key, or argument value at any depth that contains a control
+  character other than tab, newline and carriage return (Unicode category Cc,
+  such as NUL, ESC, form feed or DEL) denies the call fail-closed whether or not
+  a rule matches (callers that must pass such values supply their own
+  `tool_call_formatter`); the tool
   name, argument keys, string values and joined sequence lines are each also
   read as plain words, in linear time and after hidden-character and NFKC
   normalization, with letters, numbers and their attached combining marks as

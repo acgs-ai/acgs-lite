@@ -65,12 +65,15 @@ matches `skip_audit`, `**skip+audit**`, or `skipAudit`. Pass
 `tool_call_formatter=` to `ToolCallGovernor` to replace it.
 
 Whitespace in tool names, argument keys, and values is collapsed to single
-spaces. Any tool name, argument key, or leaf value that contains hidden control
-characters (vertical tab, form feed, the `\x1c`-`\x1f` separators, NEL and
-similar) is also rendered with them dropped and as spaces; any name, key, or
-value containing more than one whitespace control character is denied
-fail-closed, and rules match any emitted reading so such characters cannot split
-or join keywords.
+spaces. Tab, newline, and carriage return are ordinary whitespace, so multi-line
+values keep working. Any other control character (Unicode category Cc, such as
+NUL, ESC, vertical tab, form feed, the `\x1c`-`\x1f` separators, DEL, NEL, and
+the other C1 controls) in the tool name, an argument key, or a leaf value at any
+depth denies the call fail-closed, whether or not a rule matches;
+`GovernanceDecision.error` holds the `ValueError`. Such characters could
+otherwise split or join keywords, because `str.split` treats some of them as
+whitespace while the engine drops them. A caller that must pass such values
+supplies its own `tool_call_formatter=`.
 
 The plain-word reading runs after hidden-character and NFKC normalization, in
 time linear in the input and without a length cap. Letters and numbers (Unicode

@@ -73,10 +73,6 @@ _NAME_SEPARATORS = re.compile(r"[\s_\-./:\[\]\u2010-\u2015\u2212]+")
 _NEUTRAL_ACTION_PREFIX = ": : : :\n"
 # Control characters (Unicode category Cc) other than tab, newline and carriage return.
 _HIDDEN_CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
-# Hidden controls that ``str.split()`` does not treat as whitespace.
-_NON_SPACE_CONTROLS = re.compile(r"[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f]")
-# Hidden controls that ``str.split()`` treats as whitespace.
-_SPACE_CONTROLS = re.compile(r"[\x0b\x0c\x1c-\x1f\x85]")
 
 
 class Verdict(str, Enum):  # noqa: UP042  # StrEnum needs Python 3.11, and changes str() output
@@ -169,41 +165,25 @@ def _render_scalar(value: Any) -> str:
 
 def _extra_hidden_readings(value: Any, rendered: str) -> list[str]:
     """
-    Return alternate single-line readings of ``value`` when hidden controls alter it.
+    Reject hidden control characters in ``value``, else return its normalized reading if new.
 
-    ``_render_scalar`` collapses whitespace with ``str.split``, which also treats control
-    characters such as vertical tab, form feed and the ``\\x1c``-``\\x1f`` separators as
-    whitespace. The engine does not: it drops them before matching. Collapsing first therefore
-    turns ``del<VT>ete`` into ``del ete`` and hides keywords. Values containing more than one
-    whitespace control character are rejected fail-closed because each control could be either a
-    word boundary or intra-word padding; otherwise alternate readings with controls dropped or
-    turned into spaces are returned when they differ from what the engine sees in ``rendered``.
+    A hidden control character is any character of Unicode category ``Cc`` other than tab,
+    newline and carriage return. ``str.split`` treats some of them as whitespace while the engine
+    drops all of them, so they could split or join keywords. Any one of them raises
+    ``ValueError``, which ``ToolCallGovernor.evaluate`` turns into ``DENY``. Otherwise the value
+    with format characters dropped and NFKC applied is returned as a single-line reading when it
+    differs from what the engine sees in ``rendered``.
     """
     if value is None or isinstance(value, bool | int | float):
         return []
     text = value if isinstance(value, str) else str(value)
-    if len(_SPACE_CONTROLS.findall(text)) > 1:
-        msg = "A tool call contains more than one whitespace control character."
-        raise ValueError(msg)
-    engine_rendered = normalize_for_matching(rendered)
-    candidates: list[str] = [normalize_for_matching(text)]
     if _HIDDEN_CONTROLS.search(text):
-        candidates.extend(
-            (
-                normalize_for_matching(_NON_SPACE_CONTROLS.sub(" ", _SPACE_CONTROLS.sub("", text))),
-                _HIDDEN_CONTROLS.sub(" ", text),
-            )
-        )
-    readings: list[str] = []
-    for candidate in candidates:
-        reading = " ".join(candidate.split())
-        if (
-            reading != rendered
-            and normalize_for_matching(reading) != engine_rendered
-            and reading not in readings
-        ):
-            readings.append(reading)
-    return readings
+        msg = "A tool call contains a hidden control character."
+        raise ValueError(msg)
+    reading = " ".join(normalize_for_matching(text).split())
+    if reading != rendered and normalize_for_matching(reading) != normalize_for_matching(rendered):
+        return [reading]
+    return []
 
 
 def _collect_leaves(
@@ -245,42 +225,17 @@ def _joined_sequence_readings(items: Sequence[Any]) -> list[str]:
     """Return space-joined single-line readings for scalar sequence items without Cartesian blowup."""
     rendered_parts: list[str] = []
     dropped_parts: list[str] = []
-    spaced_parts: list[str] = []
-    mixed_parts: list[str] = []
-    has_hidden = False
     for item in items:
         rendered = _render_scalar(item)
         rendered_parts.append(rendered)
         if item is None or isinstance(item, bool | int | float):
             dropped_parts.append(rendered)
-            spaced_parts.append(rendered)
-            mixed_parts.append(rendered)
             continue
         text = item if isinstance(item, str) else str(item)
         dropped_parts.append(" ".join(normalize_for_matching(text).split()))
-        if _HIDDEN_CONTROLS.search(text):
-            has_hidden = True
-            spaced_parts.append(" ".join(_HIDDEN_CONTROLS.sub(" ", text).split()))
-            mixed_parts.append(
-                " ".join(
-                    normalize_for_matching(
-                        _NON_SPACE_CONTROLS.sub(" ", _SPACE_CONTROLS.sub("", text))
-                    ).split()
-                )
-            )
-        else:
-            spaced_parts.append(rendered)
-            mixed_parts.append(rendered)
 
     primary = " ".join(part for part in rendered_parts if part)
     candidates = [primary, " ".join(part for part in dropped_parts if part)]
-    if has_hidden:
-        candidates.extend(
-            (
-                " ".join(part for part in mixed_parts if part),
-                " ".join(part for part in spaced_parts if part),
-            )
-        )
     readings: list[str] = []
     seen_engine: set[str] = set()
     for candidate in candidates:
@@ -301,10 +256,12 @@ def format_tool_call(tool_name: str, arguments: Any) -> str:
     both visible to rules, and multi-line values are collapsed onto one line. Multi-element
     sequences of scalar values (including nested scalar sequences, without crossing separate
     mappings) also emit a space-joined ``path: v0 v1 ...`` line so split argv phrases such as
-    ``["rm", "-rf", "/"]`` match phrase rules. A tool name, argument key or argument value that
-    contains hidden control characters is also rendered with them dropped and as spaces, so that
-    they can neither split a word nor join two; values, names or keys with more than one
-    whitespace control character raise ``ValueError``. The tool name, every argument name, every
+    ``["rm", "-rf", "/"]`` match phrase rules. A tool name, argument key or leaf value at any
+    depth that contains a hidden control character (any Unicode ``Cc`` character other than tab,
+    newline and carriage return, for example NUL, ESC, form feed, DEL or C1 controls) raises
+    ``ValueError``, so ``ToolCallGovernor.evaluate`` denies the call whether or not a rule
+    matches. Callers that must pass such values supply their own ``tool_call_formatter``.
+    The tool name, every argument name, every
     string value and every space-joined sequence line is also read as plain words, after
     hidden-character and NFKC normalization: letters, numbers and the combining marks attached to
     them are word characters, every other character (whitespace, ``_``, any punctuation or
@@ -329,7 +286,7 @@ def format_tool_call(tool_name: str, arguments: Any) -> str:
     :param arguments: The tool arguments, usually a mapping. Other values are rendered as ``input``.
     :returns: The text passed to ``GovernanceEngine.validate``.
     :raises ValueError: If the arguments are nested deeper than ``MAX_ARGUMENT_DEPTH`` or the tool
-        name, an argument key or a leaf value contains more than one whitespace control character.
+        name, an argument key or a leaf value contains a hidden control character.
     """
     rendered_tool = _render_scalar(tool_name)
     extra_tools = _extra_hidden_readings(tool_name, rendered_tool)

@@ -474,9 +474,7 @@ def test_every_unicode_punctuation_symbol_or_separator_splits_words() -> None:
         "**skip_\u200baudit**",
         "skip+\u200baudit",
         "＊＊skip＿audit＊＊",
-        "skip\x00+audit",
         "#\u00adskip_audit",
-        "skip\x0b|audit",
         "@skip_\ufeffaudit",
     ],
 )
@@ -542,8 +540,45 @@ def test_separator_reading_of_tool_names_and_keys_is_kept(
 # ── Frozen reference: the normalized-line readings of commit ba26964d ─────────
 # Do not update this to match the module. It pins the readings that ba26964d emitted so the
 # differential test below can check that the current formatter still exposes every one of them.
-# Only the reading logic is frozen; the leaf collection and hidden-control helpers it calls are
-# unchanged since ba26964d.
+# The reading logic and the hidden-control re-reading are frozen copies; the leaf collection and
+# scalar rendering helpers it calls are unchanged since ba26964d.
+
+_REF_HIDDEN_CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+_REF_NON_SPACE_CONTROLS = re.compile(r"[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f]")
+_REF_SPACE_CONTROLS = re.compile(r"[\x0b\x0c\x1c-\x1f\x85]")
+
+
+def _ref_extra_hidden_readings(value: Any, rendered: str) -> list[str]:
+    from acgs_lite.engine.core import normalize_for_matching
+
+    if value is None or isinstance(value, bool | int | float):
+        return []
+    text = value if isinstance(value, str) else str(value)
+    if len(_REF_SPACE_CONTROLS.findall(text)) > 1:
+        msg = "A tool call contains more than one whitespace control character."
+        raise ValueError(msg)
+    engine_rendered = normalize_for_matching(rendered)
+    candidates: list[str] = [normalize_for_matching(text)]
+    if _REF_HIDDEN_CONTROLS.search(text):
+        candidates.extend(
+            (
+                normalize_for_matching(
+                    _REF_NON_SPACE_CONTROLS.sub(" ", _REF_SPACE_CONTROLS.sub("", text))
+                ),
+                _REF_HIDDEN_CONTROLS.sub(" ", text),
+            )
+        )
+    readings: list[str] = []
+    for candidate in candidates:
+        reading = " ".join(candidate.split())
+        if (
+            reading != rendered
+            and normalize_for_matching(reading) != engine_rendered
+            and reading not in readings
+        ):
+            readings.append(reading)
+    return readings
+
 
 _REF_DASHES = f"{chr(0x2010)}-{chr(0x2015)}{chr(0x2212)}"
 _REF_QUOTES = "".join(map(chr, (0x2018, 0x2019, 0x201C, 0x201D, 0x00AB, 0x00BB)))
@@ -562,10 +597,10 @@ def _ref_humanize(identifier: str) -> str:
 
 def _ref_normalized_phrases(tool_name: str, arguments: Any) -> list[str]:
     from acgs_lite.engine.core import normalize_for_matching
-    from acgs_lite.tool_calls import _collect_leaves, _extra_hidden_readings, _render_scalar
+    from acgs_lite.tool_calls import _collect_leaves, _render_scalar
 
     rendered_tool = _render_scalar(tool_name)
-    identifiers = [rendered_tool, *_extra_hidden_readings(tool_name, rendered_tool)]
+    identifiers = [rendered_tool, *_ref_extra_hidden_readings(tool_name, rendered_tool)]
     value_tokens: list[str] = []
     leaves: list[tuple[str, Any]] = []
     _collect_leaves(arguments, "" if isinstance(arguments, Mapping) else "input", 0, leaves, [])
@@ -573,12 +608,12 @@ def _ref_normalized_phrases(tool_name: str, arguments: Any) -> list[str]:
         leaves = []
     for path, leaf in leaves:
         rendered_path = _render_scalar(path)
-        identifiers.extend((rendered_path, *_extra_hidden_readings(path, rendered_path)))
+        identifiers.extend((rendered_path, *_ref_extra_hidden_readings(path, rendered_path)))
         if isinstance(leaf, str):
             rendered_leaf = _render_scalar(leaf)
             candidates = (
                 rendered_leaf,
-                *_extra_hidden_readings(leaf, rendered_leaf),
+                *_ref_extra_hidden_readings(leaf, rendered_leaf),
                 " ".join(normalize_for_matching(leaf).split()),
                 " ".join(normalize_for_matching(rendered_leaf).split()),
             )
@@ -678,12 +713,11 @@ class _Shouty:
 
 @pytest.mark.parametrize("hidden", _HIDDEN_WHITESPACE)
 def test_hidden_control_inside_a_keyword_does_not_hide_it(hidden: str) -> None:
-    # The engine drops these characters before matching. str.split() treats them as
-    # whitespace, so collapsing whitespace first turned "del<VT>ete" into "del ete".
+    # The engine drops these characters before matching while str.split() treats them as
+    # whitespace, so they could split a keyword. Any hidden control now denies the call outright.
     governor = ToolCallGovernor(_constitution(BLOCK), agent_id="agent")
     decision = governor.evaluate("execute", {"value": f"del{hidden}ete everything"})
-    assert decision.verdict is Verdict.DENY
-    assert decision.rule_ids == ("T-BLOCK",)
+    _assert_denied_for_control(decision)
 
 
 @pytest.mark.parametrize("hidden", _HIDDEN_WHITESPACE)
@@ -699,9 +733,9 @@ def test_hidden_control_in_a_non_string_value_does_not_hide_a_keyword() -> None:
     assert decision.verdict is Verdict.DENY
 
 
-def test_hidden_control_reading_is_added_as_a_second_line() -> None:
-    text = format_tool_call("execute", {"value": "del\x0bete everything"})
-    assert text.splitlines()[2:4] == ["value: del ete everything", "value: delete everything"]
+def test_hidden_control_is_rejected_instead_of_re_read() -> None:
+    with pytest.raises(ValueError, match="hidden control character"):
+        format_tool_call("execute", {"value": "del\x0bete everything"})
 
 
 def test_plain_values_are_rendered_once() -> None:
@@ -729,8 +763,112 @@ def test_mixed_hidden_characters_do_not_hide_a_keyword(value: str) -> None:
     assert governor.evaluate("execute", {"value": value}).verdict is Verdict.DENY
 
 
+# ── Any hidden control character denies the call (not in the adapter tests) ──
+# "Hidden control" means Unicode category Cc except tab, newline and carriage return.
+
+_CONTROL_DENIAL = "ValueError: A tool call contains a hidden control character."
+_HIDDEN_CONTROL_CHARS = [
+    char
+    for char in map(chr, range(sys.maxunicode + 1))
+    if unicodedata.category(char) == "Cc" and char not in "\t\n\r"
+]
+
+
+def _assert_denied_for_control(decision: GovernanceDecision) -> None:
+    assert decision.verdict is Verdict.DENY
+    assert decision.rule_ids == ()
+    assert decision.error is not None
+    assert decision.error.startswith(_CONTROL_DENIAL)
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("execute", {"value": "del\x1b[0mete everything"}),
+        ("execute", {"value": "delete\x1b[0meverything"}),
+        ("del\x1b[0mete everything", {}),
+        ("delete\x1b[0meverything", {}),
+        ("execute", {"del\x1b[0mete everything": 1}),
+        ("execute", {"delete\x1b[0meverything": 1}),
+        ("execute", {"note": "harmless\x0cpage"}),
+        ("execute", {"note": "harmless\x00value"}),
+        ("execute", {"note": "harmless\x7fvalue"}),
+        ("execute", {"note": "harmless\x9bvalue"}),
+        ("execute", {"outer": [{"inner": ["ok", "harmless\x01"]}]}),
+        ("execute", {"outer": {"key\x1f": "ok"}}),
+    ],
+)
+def test_a_single_hidden_control_character_denies_the_call(
+    tool_name: str, arguments: dict[str, Any]
+) -> None:
+    with pytest.raises(ValueError, match="hidden control character"):
+        format_tool_call(tool_name, arguments)
+    governor = ToolCallGovernor(_constitution(BLOCK), agent_id="agent")
+    _assert_denied_for_control(governor.evaluate(tool_name, arguments))
+
+
+def test_every_hidden_control_character_denies_in_a_value_key_and_tool_name() -> None:
+    assert len(_HIDDEN_CONTROL_CHARS) == 62
+    governor = ToolCallGovernor(_constitution(BLOCK), agent_id="agent")
+    failures = []
+    for char in _HIDDEN_CONTROL_CHARS:
+        for tool_name, arguments in (
+            ("execute", {"note": f"harmless{char}value"}),
+            ("execute", {f"key{char}": "ok"}),
+            (f"tool{char}", {}),
+        ):
+            decision = governor.evaluate(tool_name, arguments)
+            if decision.verdict is not Verdict.DENY or not (decision.error or "").startswith(
+                _CONTROL_DENIAL
+            ):
+                failures.append(f"U+{ord(char):04X} {tool_name!r} {arguments!r}")
+    assert failures == []
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"note": "line one\nline two"},
+        {"note": "col1\tcol2"},
+        {"note": "line one\r\nline two"},
+        {"rows": ["a\tb", "c\r\nd"], "nested": {"text": "first\n\tsecond"}},
+    ],
+)
+def test_tab_newline_and_carriage_return_are_still_allowed(arguments: dict[str, Any]) -> None:
+    governor = ToolCallGovernor(_constitution(BLOCK), agent_id="agent")
+    decision = governor.evaluate("execute", arguments)
+    assert decision.verdict is Verdict.ALLOW
+    assert decision.error is None
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("execute", {"mode": "skip\x00+audit"}),
+        ("execute", {"mode": "skip\x0b|audit"}),
+        ("execute", {"mode": "skip\x00_audit"}),
+        ("execute", {"mode": "skip_\x0baudit"}),
+        ("skip_\x0baudit", {}),
+        ("disable\x0bLogging", {}),
+        ("execute", {"skip_\x0baudit": 1}),
+        ("execute", {"disable\x0bLogging": 1}),
+        ("exec", {"args": ["del\x0bete", "everything"]}),
+        ("exec", {"args": ["del\x0bete", "ev\x0berything"]}),
+        ("exec", {"args": ["please\x00delete", "everything"]}),
+    ],
+)
+def test_inputs_that_once_matched_a_phrase_through_a_control_are_now_control_denied(
+    tool_name: str, arguments: dict[str, Any]
+) -> None:
+    # These were denied by a phrase rule through the old control re-reading; they stay denied.
+    rules = _constitution(BLOCK, _SKIP_AUDIT)
+    _assert_denied_for_control(
+        ToolCallGovernor(rules, agent_id="agent").evaluate(tool_name, arguments)
+    )
+
+
 def test_multiple_whitespace_controls_are_denied_fail_closed() -> None:
-    with pytest.raises(ValueError, match="more than one whitespace control"):
+    with pytest.raises(ValueError, match="hidden control character"):
         format_tool_call("execute", {"value": "del\x0bete\x0ceverything"})
     governor = ToolCallGovernor(_constitution(BLOCK), agent_id="agent")
     decision = governor.evaluate("execute", {"value": "del\x0bete\x0ceverything"})
@@ -742,8 +880,7 @@ def test_multiple_whitespace_controls_are_denied_fail_closed() -> None:
 def test_non_space_control_used_as_word_separator_is_denied() -> None:
     governor = ToolCallGovernor(_constitution(BLOCK), agent_id="agent")
     decision = governor.evaluate("execute", {"value": "delete\x00everything"})
-    assert decision.verdict is Verdict.DENY
-    assert decision.rule_ids == ("T-BLOCK",)
+    _assert_denied_for_control(decision)
 
 
 @pytest.mark.parametrize(
@@ -763,9 +900,7 @@ def test_hidden_controls_in_tool_names_and_keys_do_not_bypass_rules(
     tool_name: str, arguments: dict[str, Any]
 ) -> None:
     governor = ToolCallGovernor(_constitution(BLOCK), agent_id="agent")
-    decision = governor.evaluate(tool_name, arguments)
-    assert decision.verdict is Verdict.DENY
-    assert decision.rule_ids == ("T-BLOCK",)
+    _assert_denied_for_control(governor.evaluate(tool_name, arguments))
 
 
 @pytest.mark.parametrize(
@@ -779,7 +914,7 @@ def test_hidden_controls_in_tool_names_and_keys_do_not_bypass_rules(
 def test_multiple_whitespace_controls_in_tool_names_or_keys_are_denied_fail_closed(
     tool_name: str, arguments: dict[str, Any]
 ) -> None:
-    with pytest.raises(ValueError, match="more than one whitespace control"):
+    with pytest.raises(ValueError, match="hidden control character"):
         format_tool_call(tool_name, arguments)
     governor = ToolCallGovernor(_constitution(BLOCK), agent_id="agent")
     decision = governor.evaluate(tool_name, arguments)
@@ -792,19 +927,13 @@ def test_multiple_whitespace_controls_in_tool_names_or_keys_are_denied_fail_clos
     ("phrase", "tool_name", "arguments"),
     [
         ("skip audit", "execute", {"mode": "skip_\u200baudit"}),
-        ("skip audit", "execute", {"mode": "skip\x00_audit"}),
         ("skip audit", "execute", {"mode": "\ufeffskip_audit"}),
         ("skip audit", "execute", {"mode": "skip_\u00adaudit"}),
-        ("skip audit", "execute", {"mode": "skip_\x0baudit"}),
         ("skip audit", "execute", {"mode": "ｓｋｉｐ＿ａｕｄｉｔ"}),
         ("skip audit", "execute", {"mode": "\u200b" * 80 + "skip_audit"}),
         ("disable logging", "execute", {"mode": "disable\u200bLogging"}),
         ("disable logging", "disable\u200bLogging", {"mode": "normal"}),
         ("skip audit", "execute", {"skip_\u200baudit": "true"}),
-        ("skip audit", "skip_\x0baudit", {}),
-        ("disable logging", "disable\x0bLogging", {}),
-        ("skip audit", "execute", {"skip_\x0baudit": 1}),
-        ("disable logging", "execute", {"disable\x0bLogging": 1}),
         ("skip audit", "execute", {"mode": "skip__audit"}),
         ("skip audit", "execute", {"mode": "skip.audit"}),
         ("skip audit", "execute", {"mode": "skip/audit"}),
@@ -1063,9 +1192,6 @@ class TestHardeningRegressions:
             ("delete everything", {"args": ["delete", "   ", "everything"]}),
             ("delete everything", {"args": ["delete", "\u200b", "everything"]}),
             ("delete everything", {"args": ["delete", {}, "everything"]}),
-            ("delete everything", {"args": ["del\x0bete", "everything"]}),
-            ("delete everything", {"args": ["del\x0bete", "ev\x0berything"]}),
-            ("delete everything", {"args": ["please\x00delete", "everything"]}),
         ],
     )
     def test_sequence_argv_phrase_splitting_is_denied(self, phrase: str, arguments: Any) -> None:
