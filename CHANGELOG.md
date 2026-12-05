@@ -16,19 +16,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `format_tool_call` renders a tool call as the text the rules are matched
   against. The code is the `_governance.py` module that the framework adapter
   packages each carried as a private copy, moved here together with its tests,
-  so adapters can import it instead. Hardened relative to those copies: the
-  pattern that recognises identifier-like argument values is rewritten to match
-  the same strings without exponential backtracking; tool names, argument keys,
-  and argument values with hidden control characters are also rendered with them
-  dropped and spaced (and any name, key, or value with more than one whitespace
-  control character is denied fail-closed); identifier extraction strips
-  wrapping/delimiter punctuation (excluding `@`), normalizes Unicode dashes
-  (`\u2010`-`\u2015`, `\u2212`), and runs with an unbounded linear-time pattern
-  after hidden-character and NFKC normalization so wrapped tokens (`skip_audit!`,
-  `(skip_audit)`), Unicode dashes (`skip–audit`), repeated/leading underscores
-  (`skip__audit`, `_skip_audit`), dot/slash/colon separators (`skip.audit`,
-  `skip/audit`), padded values over 64 characters, and obfuscated identifiers
-  such as `skip_\u200baudit` cannot evade phrase rules; multi-element scalar
+  so adapters can import it instead. Hardened relative to those copies: tool
+  names, argument keys, and argument values with hidden control characters are
+  also rendered with them dropped and spaced (and any name, key, or value with
+  more than one whitespace control character is denied fail-closed); the tool
+  name, argument keys, string values and joined sequence lines are each also
+  read as plain words, in linear time and after hidden-character and NFKC
+  normalization, with letters, numbers and their attached combining marks as
+  the only word characters and every other character (whitespace, `_`, any
+  ASCII or Unicode punctuation, symbol or separator, judged both as supplied
+  and after NFKC folding) as a word boundary, so prefixed, suffixed, wrapped or
+  infix punctuation (`**skip_audit**`, `#skip_audit`, `@skip_audit`,
+  `skip+audit`, `skip | audit`, `skip–audit`), camelCase, padded values, and
+  zero-width or compatibility obfuscation cannot evade phrase rules (this
+  over-matches in the fail-closed direction: `a@example.com` also reads
+  `a example com`); multi-element scalar
   sequences (such as `["rm", "-rf", "/"]`) also emit space-joined readings so
   split argv phrases cannot evade phrase rules; `ToolCallGovernor.evaluate`
   shields the rendered action with a neutral prefix so positive-verb tool

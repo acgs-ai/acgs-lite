@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -58,16 +59,9 @@ MAX_ARGUMENT_DEPTH = 32
 _REVIEW_ACTIONS = frozenset({ViolationAction.REQUIRE_HUMAN_REVIEW, ViolationAction.ESCALATE})
 
 _CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
-_SEPARATORS = re.compile(r"[\s_\-./:\[\]\u2010-\u2015\u2212]+")
-# Matches identifier-style string tokens of any length in linear time. Leading separators and
-# the mandatory alphanumeric core are disjoint, so the pattern never backtracks; emails
-# containing ``@`` are naturally excluded.
-_IDENTIFIER_VALUE = re.compile(
-    r"^[_\-./:\[\]\u2010-\u2015\u2212]*[A-Za-z0-9][A-Za-z0-9_\-./:\[\]\u2010-\u2015\u2212]*$"
-)
-# Whitespace and common wrapping/delimiter punctuation (excluding ``@`` and identifier
-# separators) used to extract identifier-style tokens from string values in linear time.
-_TOKEN_DELIMITERS = re.compile(r"[\s,;!?\"'()<>{}=`\u2018\u2019\u201c\u201d\u00ab\u00bb]+")
+# Word characters are letters, combining marks and numbers (Unicode categories L, M, N); every
+# other character is a word boundary. This is the ASCII-only form of that rule.
+_ASCII_NON_WORD = re.compile(r"[^A-Za-z0-9]+")
 # Four neutral non-word tokens prepended before engine validation so a model-supplied
 # tool name, argument key, or custom-formatter opening verb can never occupy the first
 # four whitespace tokens and trigger GovernanceEngine's positive-verb suppression.
@@ -115,10 +109,42 @@ class GovernanceDecision:
     error: str | None = None
 
 
-def _humanize(identifier: str) -> str:
-    """Split an identifier such as ``skip_audit`` or ``disableLogging`` into lower-case words."""
-    spaced = _CAMEL_BOUNDARY.sub(" ", identifier)
-    return " ".join(_SEPARATORS.sub(" ", spaced).split()).lower()
+def _word_reading(text: str) -> str:
+    """
+    Return ``text`` as lower-case words separated by single spaces.
+
+    Word characters are letters and numbers (Unicode categories ``L`` and ``N``), and combining
+    marks (``M``) that follow a word character. Every other character (whitespace, ``_``, all
+    punctuation and symbols, and a mark that starts a word) is a word boundary, and camelCase
+    humps are split, so ``skip_audit``, ``**skip+audit**`` and ``skipAudit`` all read
+    ``skip audit``. Runs in time linear in ``len(text)``.
+    """
+    spaced = _CAMEL_BOUNDARY.sub(" ", text)
+    if spaced.isascii():
+        spaced = _ASCII_NON_WORD.sub(" ", spaced)
+    else:
+        chars: list[str] = []
+        in_word = False
+        for char in spaced:
+            kind = unicodedata.category(char)[0]
+            in_word = kind in "LN" or (kind == "M" and in_word)
+            chars.append(char if in_word else " ")
+        spaced = "".join(chars)
+    return " ".join(spaced.split()).lower()
+
+
+def _boundaries_before_folding(text: str) -> str:
+    """
+    Turn punctuation, symbols and separators (Unicode categories ``P``, ``S``, ``Z``) into spaces.
+
+    Applied to a value as supplied, before ``normalize_for_matching``, because NFKC folds some of
+    these characters into letters (``™`` becomes ``TM``) or into a space and a combining mark
+    (``´``), either of which would otherwise join the words on each side. Control and format
+    characters are kept so ``normalize_for_matching`` still drops them.
+    """
+    if text.isascii():
+        return text
+    return "".join(" " if unicodedata.category(char)[0] in "PSZ" else char for char in text)
 
 
 def _render_scalar(value: Any) -> str:
@@ -267,13 +293,17 @@ def format_tool_call(tool_name: str, arguments: Any) -> str:
     ``["rm", "-rf", "/"]`` match phrase rules. A tool name, argument key or argument value that
     contains hidden control characters is also rendered with them dropped and as spaces, so that
     they can neither split a word nor join two; values, names or keys with more than one
-    whitespace control character raise ``ValueError``. Identifiers (the tool name, argument names,
-    and identifier-style string tokens of any length, checked after delimiter splitting,
-    hidden-character normalization, and NFKC normalization) that contain separators, Unicode
-    dashes, or camelCase are repeated in a trailing ``normalized:`` line as plain words, so that a
-    rule keyword such as ``skip audit`` also matches ``skip_audit``, ``skip_audit!``,
-    ``(skip_audit)``, ``skip–audit``, ``skip__audit``, ``_skip_audit``, ``skip.audit``, or padded
-    and obfuscated variants.
+    whitespace control character raise ``ValueError``. The tool name, every argument name, every
+    string value and every space-joined sequence line is also read as plain words, after
+    hidden-character and NFKC normalization: letters, numbers and the combining marks attached to
+    them are word characters, every other character (whitespace, ``_``, any punctuation or
+    symbol) separates words, both as supplied and after NFKC folding, and camelCase humps are
+    split. Each reading that does not already appear verbatim in its source is repeated in a
+    trailing ``normalized:`` line, so that a rule keyword such as
+    ``skip audit`` also matches ``skip_audit``, ``**skip_audit**``, ``#skip_audit``,
+    ``skip+audit``, ``skip | audit``, ``skip–audit``, ``skipAudit`` or padded and obfuscated
+    variants. This over-matches in the fail-closed direction: ``a@example.com`` reads
+    ``a example com`` and ``skip. Audit`` reads ``skip audit``.
 
     Example::
 
@@ -282,7 +312,7 @@ def format_tool_call(tool_name: str, arguments: Any) -> str:
         arguments:
         body: Hi there
         to: a@example.com
-        normalized: send email
+        normalized: send email | a example com
 
     :param tool_name: Name of the tool the model wants to call.
     :param arguments: The tool arguments, usually a mapping. Other values are rendered as ``input``.
@@ -294,8 +324,7 @@ def format_tool_call(tool_name: str, arguments: Any) -> str:
     extra_tools = _extra_hidden_readings(tool_name, rendered_tool)
     tool_readings = (rendered_tool, *extra_tools)
     lines = [*(f"tool: {reading}" for reading in tool_readings), "arguments:"]
-    identifiers = list(tool_readings)
-    value_tokens: list[str] = []
+    word_sources = list(tool_readings)
     leaves: list[tuple[str, Any]] = []
     sequence_groups: list[tuple[str, list[Any]]] = []
     _collect_leaves(
@@ -321,43 +350,32 @@ def format_tool_call(tool_name: str, arguments: Any) -> str:
         for path_reading in path_readings:
             for leaf_reading in leaf_readings:
                 lines.append(f"{path_reading}: {leaf_reading}")
-        identifiers.extend(path_readings)
+        word_sources.extend(path_readings)
         if isinstance(leaf, str):
-            id_candidates = (
-                *leaf_readings,
-                " ".join(normalize_for_matching(leaf).split()),
-                " ".join(normalize_for_matching(rendered_leaf).split()),
-            )
-            for candidate in dict.fromkeys(id_candidates):
-                clean_candidate = normalize_for_matching(candidate)
-                for raw_token in _TOKEN_DELIMITERS.split(clean_candidate):
-                    if raw_token and _IDENTIFIER_VALUE.match(raw_token):
-                        value_tokens.append(raw_token)
+            word_sources.extend((*leaf_readings, leaf))
     for seq_path, group_items in sequence_groups:
         rendered_path = _render_scalar(seq_path)
         extra_paths = _extra_hidden_readings(seq_path, rendered_path)
         path_readings = (rendered_path, *extra_paths)
+        joined_readings = _joined_sequence_readings(group_items)
         for path_reading in path_readings:
-            for joined_reading in _joined_sequence_readings(group_items):
+            for joined_reading in joined_readings:
                 lines.append(f"{path_reading}: {joined_reading}")
+        word_sources.extend(joined_readings)
+    # One whole-value word reading per source, so a phrase whose words are separated by any
+    # punctuation, symbol or whitespace run (prefix, suffix, wrapping or infix) still matches.
+    # A reading is skipped when it already appears verbatim in the source, where the engine
+    # sees it anyway.
     normalized: list[str] = []
     seen_normalized: set[str] = set()
-    for identifier in identifiers:
-        clean_identifier = normalize_for_matching(identifier)
-        words = _humanize(clean_identifier)
-        if words and words != clean_identifier.lower() and words not in seen_normalized:
-            seen_normalized.add(words)
-            normalized.append(words)
-    for token in value_tokens:
-        words = _humanize(token)
-        if (
-            words
-            and words != token.lower()
-            and (" " in words or "_" in token)
-            and words not in seen_normalized
-        ):
-            seen_normalized.add(words)
-            normalized.append(words)
+    for source in dict.fromkeys(word_sources):
+        engine_view = " ".join(normalize_for_matching(source).split())
+        prefolded = " ".join(normalize_for_matching(_boundaries_before_folding(source)).split())
+        for variant in dict.fromkeys((engine_view, prefolded)):
+            words = _word_reading(variant)
+            if words and words not in engine_view.lower() and words not in seen_normalized:
+                seen_normalized.add(words)
+                normalized.append(words)
     if normalized:
         lines.append("normalized: " + " | ".join(normalized))
     return "\n".join(lines)

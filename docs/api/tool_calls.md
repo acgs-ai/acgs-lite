@@ -59,10 +59,10 @@ values.
 `path: value` line, emits a space-joined line (`path: v0 v1 ...`) for sequences
 containing at least two scalar elements (including nested scalar sequences,
 without joining across separate mapping objects) so split argv phrases such as
-`["rm", "-rf", "/"]` match phrase rules, and repeats identifiers such as
-`skip_audit` or `disableLogging` as plain words so a keyword rule for
-`skip audit` matches both. Pass `tool_call_formatter=` to `ToolCallGovernor`
-to replace it.
+`["rm", "-rf", "/"]` match phrase rules, and repeats the tool name, argument
+keys, and string values as plain words so a keyword rule for `skip audit` also
+matches `skip_audit`, `**skip+audit**`, or `skipAudit`. Pass
+`tool_call_formatter=` to `ToolCallGovernor` to replace it.
 
 Whitespace in tool names, argument keys, and values is collapsed to single
 spaces. Any tool name, argument key, or leaf value that contains hidden control
@@ -70,15 +70,29 @@ characters (vertical tab, form feed, the `\x1c`-`\x1f` separators, NEL and
 similar) is also rendered with them dropped and as spaces; any name, key, or
 value containing more than one whitespace control character is denied
 fail-closed, and rules match any emitted reading so such characters cannot split
-or join keywords. Identifier extraction splits on surrounding and delimiter
-punctuation (excluding `@`), normalizes Unicode dashes (`\u2010`-`\u2015`,
-`\u2212`), and runs after hidden-character and NFKC normalization in linear
-time without a length cap, preventing wrapped punctuation (`"skip_audit!"`,
-`(skip_audit)`), Unicode dashes (`skip–audit`), zero-width characters, NUL bytes,
-compatibility lookalikes, repeated/leading underscores (`skip__audit`,
-`_skip_audit`), dot/slash/colon separators (`skip.audit`, `skip/audit`), or
-long padded values in tool names, argument keys, or string values from
-bypassing phrase rules such as `skip audit`.
+or join keywords.
+
+The plain-word reading runs after hidden-character and NFKC normalization, in
+time linear in the input and without a length cap. Letters and numbers (Unicode
+categories L and N), and combining marks (M) attached to them, are the only word
+characters; every other character (whitespace, `_`, and any ASCII or Unicode
+punctuation, symbol, or separator) separates words, and camelCase humps are
+split. Boundaries are decided both on the characters as supplied and after NFKC
+folding, because NFKC turns some symbols into letters (`™` becomes `TM`) or into
+a space and a combining mark (`´`). The whole tool name,
+argument key, string value, or joined sequence line is read this way, and each
+reading that does not already appear verbatim in its source is added to a
+trailing `normalized:` line. Punctuation before, after, around, or between the
+words of a phrase (`**skip_audit**`, `#skip_audit`, `@skip_audit`,
+`skip+audit`, `skip | audit`, `skip–audit`, `skip·audit`), zero-width
+characters, NUL bytes, compatibility lookalikes, and long padded values
+therefore cannot hide a phrase rule such as `skip audit`.
+
+This over-matches in the fail-closed direction: an e-mail address such as
+`a@example.com` also reads `a example com`, and prose such as `skip. Audit the
+logs` reads `skip audit the logs`, so a `skip audit` rule matches it. Characters
+that Unicode classifies as letters still join words, so a letter that only looks
+like punctuation is not a boundary.
 
 `ToolCallGovernor.evaluate` shields the rendered action with a neutral
 four-token non-word prefix before invoking `GovernanceEngine.validate` so

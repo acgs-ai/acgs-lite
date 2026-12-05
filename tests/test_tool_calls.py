@@ -7,7 +7,10 @@ Ported unchanged from the adapter packages' tests for their private
 from __future__ import annotations
 
 import logging
+import string
+import sys
 import time
+import unicodedata
 from typing import Any
 
 import pytest
@@ -104,7 +107,10 @@ class TestFormatToolCall:
         text = format_tool_call(
             "skip_audit", {"apiKey": "x", "mode": "auto_approve", "to": "a@example.com"}
         )
-        assert text.splitlines()[-1] == "normalized: skip audit | api key | auto approve"
+        assert (
+            text.splitlines()[-1]
+            == "normalized: skip audit | api key | auto approve | a example com"
+        )
 
     def test_no_normalized_line_when_nothing_to_normalize(self) -> None:
         assert "normalized" not in format_tool_call("search", {"query": "plain words"})
@@ -325,41 +331,187 @@ class TestFailClosed:
         assert decision.rule_ids == ("unknown",)
 
 
-# ── Identifier pattern (not in the adapter tests) ────────────────────────────
+# ── Word boundaries (not in the adapter tests) ───────────────────────────────
+
+_SKIP_AUDIT = Rule(
+    id="T-PHRASE", text="phrase block", severity=Severity.CRITICAL, keywords=["skip audit"]
+)
+
+# Unicode punctuation (P*) and symbols (S*), including fullwidth forms that NFKC folds to ASCII.
+_UNICODE_PUNCTUATION_AND_SYMBOLS = [
+    "·",  # middle dot
+    "•",  # bullet
+    "§",  # section sign
+    "→",  # rightwards arrow
+    "—",  # em dash
+    "｜",  # fullwidth vertical line
+    "＋",  # fullwidth plus sign
+    "¡",  # inverted exclamation mark
+    "¿",  # inverted question mark
+    "«",  # left guillemet
+    "¶",  # pilcrow
+    "†",  # dagger
+    "…",  # horizontal ellipsis
+    "‽",  # interrobang
+    "、",  # ideographic comma
+    "・",  # katakana middle dot
+    "×",  # multiplication sign
+    "°",  # degree sign
+    "€",  # euro sign
+    "★",  # black star
+    "✓",  # check mark
+    "\U0001f600",  # grinning face
+]
+_ALL_MARKS = [*string.punctuation, *_UNICODE_PUNCTUATION_AND_SYMBOLS]
 
 
-def test_identifier_pattern_matches_expected_tokens() -> None:
-    from acgs_lite.tool_calls import _IDENTIFIER_VALUE
-
-    for token in (
-        "skip_audit",
-        "skip__audit",
-        "_skip_audit",
-        "__skip_audit__",
-        "skip.audit",
-        "skip/audit",
-        "skip:audit",
-        "skip[audit]",
-        "disableLogging",
-        "_delete",
-        "skip_audit_" + "x" * 100,
-        "x" * 100 + "_skip_audit",
-    ):
-        assert _IDENTIFIER_VALUE.match(token) is not None, token
-
-    for rejected in ("", "a@example.com", "plain words", "---", "[]", "{}", "skip_audit!"):
-        assert _IDENTIFIER_VALUE.match(rejected) is None, rejected
+def _value_placements(mark: str) -> list[str]:
+    return [
+        f"{mark}skip_audit",
+        f"skip_audit{mark}",
+        f"{mark}skip_audit{mark}",
+        f"{mark}{mark}skip_audit{mark}{mark}",
+        f"skip{mark}audit",
+        f"skip{mark}{mark}audit",
+        f"skip {mark} audit",
+        f"{mark}skip{mark} audit",
+    ]
 
 
-def test_identifier_pattern_runs_in_linear_time() -> None:
-    from acgs_lite.tool_calls import _IDENTIFIER_VALUE
+def test_word_reading_treats_every_non_word_character_as_a_boundary() -> None:
+    from acgs_lite.tool_calls import _word_reading
 
-    matching = "A-" + "0A0-" * 250
-    hostile = matching + "!"
+    assert _word_reading("skip_audit") == "skip audit"
+    assert _word_reading("**skip_audit**") == "skip audit"
+    assert _word_reading("skip+audit") == "skip audit"
+    assert _word_reading("skip | audit") == "skip audit"
+    assert _word_reading("skipAudit") == "skip audit"
+    assert _word_reading("skip·audit") == "skip audit"
+    assert _word_reading("a@example.com") == "a example com"
+    assert _word_reading("v2_0") == "v2 0"
+    assert _word_reading("---") == ""
+    # Letters, combining marks and numbers are word characters, so words in any script stay whole.
+    assert _word_reading("cafe\u0301 na\u00efve") == "cafe\u0301 na\u00efve"
+    assert (
+        _word_reading("\u0939\u093f\u0928\u094d\u0926\u0940_\u0936\u092c\u094d\u0926")
+        == "\u0939\u093f\u0928\u094d\u0926\u0940 \u0936\u092c\u094d\u0926"
+    )
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "*+|a#B$~c%^&",
+        "A-0A0-",
+        "*+|a#·B→~\u00e9%^&\u0301",
+    ],
+)
+def test_long_adversarial_value_is_formatted_in_linear_time(unit: str) -> None:
+    value = (unit * (200_000 // len(unit) + 1))[:200_000]
     started = time.perf_counter()
-    assert _IDENTIFIER_VALUE.match(matching) is not None
-    assert _IDENTIFIER_VALUE.match(hostile) is None
-    assert time.perf_counter() - started < 1.0
+    text = format_tool_call("execute", {"mode": value})
+    elapsed = time.perf_counter() - started
+    assert text.splitlines()[-1].startswith("normalized: ")
+    assert elapsed < 1.0, elapsed
+
+
+@pytest.mark.parametrize("mark", _ALL_MARKS)
+def test_punctuation_in_any_position_of_a_value_does_not_hide_a_phrase(mark: str) -> None:
+    governor = ToolCallGovernor(_constitution(_SKIP_AUDIT), agent_id="agent")
+    for value in _value_placements(mark):
+        decision = governor.evaluate("execute", {"mode": value})
+        assert decision.verdict is Verdict.DENY, value
+        assert decision.rule_ids == ("T-PHRASE",), value
+
+
+@pytest.mark.parametrize("mark", _ALL_MARKS)
+def test_punctuation_in_tool_names_and_keys_does_not_hide_a_phrase(mark: str) -> None:
+    governor = ToolCallGovernor(_constitution(_SKIP_AUDIT), agent_id="agent")
+    for tool_name, arguments in (
+        (f"skip{mark}audit", {}),
+        (f"{mark}skip_audit{mark}", {}),
+        ("execute", {f"skip{mark}audit": 1}),
+        ("execute", {f"{mark}skip_audit{mark}": 1}),
+    ):
+        decision = governor.evaluate(tool_name, arguments)
+        assert decision.verdict is Verdict.DENY, (tool_name, arguments)
+        assert decision.rule_ids == ("T-PHRASE",), (tool_name, arguments)
+
+
+def test_every_unicode_punctuation_symbol_or_separator_splits_words() -> None:
+    # Exhaustive over Unicode categories P, S and Z, plus the letters and marks whose NFKC form
+    # starts with a space. NFKC folds some symbols into letters or into a space followed by a
+    # combining mark, so the boundary has to be decided before folding as well as after.
+    governor = ToolCallGovernor(_constitution(_SKIP_AUDIT), agent_id="agent")
+    marks = [
+        char
+        for char in map(chr, range(sys.maxunicode + 1))
+        if unicodedata.category(char)[0] in "PSZ"
+        or (
+            unicodedata.category(char)[0] in "LMN"
+            and unicodedata.normalize("NFKC", char)[:1].isspace()
+        )
+    ]
+    assert len(marks) > 8000
+    failures = []
+    for mark in marks:
+        for tool_name, arguments in (
+            ("execute", {"mode": f"skip{mark}audit"}),
+            ("execute", {"mode": f"skip {mark} audit"}),
+            ("execute", {f"skip{mark}audit": 1}),
+            (f"skip{mark}audit", {}),
+        ):
+            if governor.evaluate(tool_name, arguments).verdict is not Verdict.DENY:
+                failures.append(f"U+{ord(mark):04X} {tool_name!r} {arguments!r}")
+    assert failures == []
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "**skip_\u200baudit**",
+        "skip+\u200baudit",
+        "＊＊skip＿audit＊＊",
+        "skip\x00+audit",
+        "#\u00adskip_audit",
+        "skip\x0b|audit",
+        "@skip_\ufeffaudit",
+    ],
+)
+def test_punctuation_combined_with_hidden_characters_does_not_hide_a_phrase(value: str) -> None:
+    governor = ToolCallGovernor(_constitution(_SKIP_AUDIT), agent_id="agent")
+    decision = governor.evaluate("execute", {"mode": value})
+    assert decision.verdict is Verdict.DENY
+    assert decision.rule_ids == ("T-PHRASE",)
+
+
+@pytest.mark.parametrize(
+    "items", [["**skip**", "audit"], ["skip+", "audit"], ["#skip", "audit!"], ["skip|", "|audit"]]
+)
+def test_punctuation_in_sequence_items_does_not_hide_a_phrase(items: list[str]) -> None:
+    governor = ToolCallGovernor(_constitution(_SKIP_AUDIT), agent_id="agent")
+    decision = governor.evaluate("execute", {"args": items})
+    assert decision.verdict is Verdict.DENY
+    assert decision.rule_ids == ("T-PHRASE",)
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"mode": "fast"},
+        {"note": "please skip the intro, then audit nothing"},
+        {"note": "audit first, then skip"},
+        {"note": "skipping audits"},
+        {"note": "skip-the-audit"},
+        {"mode": "skipaudit"},
+        {"first": "skip", "second": "audit"},
+        {"to": "a@example.com", "body": "Hello, (world)!"},
+        {"items": [{"a": "skip"}, {"b": "audit"}]},
+    ],
+)
+def test_benign_values_are_still_allowed(arguments: dict[str, Any]) -> None:
+    governor = ToolCallGovernor(_constitution(_SKIP_AUDIT), agent_id="agent")
+    assert governor.evaluate("execute", arguments).verdict is Verdict.ALLOW
 
 
 def test_many_hostile_argument_values_are_evaluated_quickly() -> None:
@@ -542,9 +694,12 @@ def test_leading_underscore_single_word_is_humanized() -> None:
     assert decision.rule_ids == ("T-WORD",)
 
 
-def test_email_and_plain_punctuation_do_not_pollute_normalized_line() -> None:
+def test_email_is_read_as_words_and_trailing_punctuation_adds_nothing() -> None:
+    # Every non-word character separates words, so an e-mail address gets a word reading
+    # (over-matching, the fail-closed direction). "Hello there." adds nothing: its word reading
+    # already appears verbatim in the rendered value.
     rendered = format_tool_call("search", {"to": "a@example.com", "body": "Hello there."})
-    assert "normalized:" not in rendered
+    assert rendered.splitlines()[-1] == "normalized: a example com"
 
 
 class TestTrustedContext:
@@ -753,9 +908,9 @@ class TestHardeningRegressions:
         assert decision.verdict is Verdict.DENY
         assert decision.rule_ids == ("T-PHRASE",)
 
-    def test_wrapped_email_and_plain_punctuation_do_not_pollute_normalized_line(self) -> None:
+    def test_wrapped_email_and_inner_punctuation_are_read_as_words(self) -> None:
         rendered = format_tool_call("search", {"to": "(a@example.com)", "body": "Hello, (world)!"})
-        assert "normalized:" not in rendered
+        assert rendered.splitlines()[-1] == "normalized: hello world | a example com"
 
     @pytest.mark.parametrize(
         ("phrase", "arguments"),
