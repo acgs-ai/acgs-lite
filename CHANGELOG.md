@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `GovernanceWSGIMiddleware` and `GovernanceASGIMiddleware` no longer send
+  `X-Governance-Valid: true` on every response. The header now reports what
+  request validation found:
+  - `true`: the validated part of the request body matched no blocking rule.
+  - `false`: the request body was validated and a blocking rule matched. In
+    non-strict mode the request is still passed to the application, as before.
+  - `unchecked`: nothing was validated. This covers requests without a body
+    (including every `GET`), empty bodies, and validation that raised an error.
+
+  Before, both middlewares discarded the validation result, so a request that
+  violated the constitution, or one that was never validated, was labelled
+  `true`. Code that reads the header must treat any value other than `true` as
+  not validated.
+
+  Both middlewares now own `X-Governance-Valid` and `X-Governance-Hash`. Any
+  copy already on the response (set by the wrapped app or an upstream it
+  proxies, under any letter case) is removed. Where the middleware sets the
+  headers, the response carries exactly one of each, the middleware's own.
+  Before, the middleware appended its values after the app's, so an app-set
+  `true` was the value a first-value reader saw on a violating request. The
+  WSGI middleware also no longer modifies the header list the app passes to
+  `start_response`; it used to append to it, so an app that reused one list
+  across requests accumulated headers.
+
+  No governance header is sent at all, and any app-supplied copy is stripped,
+  in these cases:
+  - requests to a path in `skip_paths` (both middlewares);
+  - the ASGI middleware with `validate_responses=False`;
+  - ASGI scopes other than `http` (stripped from `websocket.accept` and
+    `websocket.http.response.start`; other messages pass through unchanged).
+
+  HTTP response trailers (`http.response.trailers`) are passed through
+  unchanged on every path.
+
+  When the ASGI middleware blocks a request in strict mode it raises
+  `ConstitutionalViolationError` before the app runs, so no response headers
+  are produced by the app or the middleware.
+
+  `true` covers only the text that was validated, which is unchanged by this
+  fix and is not always the whole body. The WSGI middleware validates the first
+  2000 characters. The ASGI middleware, for a JSON object that has any of the
+  keys `content`, `text`, `message`, `query`, `input` or `prompt`, validates
+  those values only. The header describes the request, not the response body.
+- Errors raised while validating a request body are now logged at `WARNING`
+  instead of `DEBUG` in both middlewares.
+
 ## [4.2.0] - 2026-11-28
 
 ### Added
