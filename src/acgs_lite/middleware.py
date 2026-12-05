@@ -27,7 +27,7 @@ from __future__ import annotations
 import io
 import json
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
 
 from acgs_lite.audit import AuditLog
@@ -56,9 +56,56 @@ DEFAULT_SKIP_PATHS: frozenset[str] = frozenset(
 BODY_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
+# Values of the X-Governance-Valid response header. The header describes the
+# request body only: "true" and "false" mean validation ran and did or did not
+# find a blocking violation; "unchecked" means nothing was validated (no body,
+# an empty body, or validation itself failed).
+GOVERNANCE_VALID = "true"
+GOVERNANCE_INVALID = "false"
+GOVERNANCE_UNCHECKED = "unchecked"
+
+# Response headers owned by the middleware. Any copy set by the wrapped app or
+# an upstream is removed, so a response carries only the middleware's own value
+# (or none, where the middleware does not vouch for the response).
+_GOVERNANCE_HEADERS: frozenset[str] = frozenset({"x-governance-valid", "x-governance-hash"})
+_GOVERNANCE_HEADERS_BYTES: frozenset[bytes] = frozenset(h.encode() for h in _GOVERNANCE_HEADERS)
+# ASGI messages that start a response to the client and carry its headers.
+_HEADER_MESSAGES: frozenset[str] = frozenset(
+    {"http.response.start", "websocket.accept", "websocket.http.response.start"}
+)
+
+
+def _strip_wsgi_headers(headers: Iterable[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Return a new header list without governance headers (names compared case-insensitively)."""
+    return [h for h in headers if h[0].lower() not in _GOVERNANCE_HEADERS]
+
+
+def _strip_asgi_headers(headers: Iterable[Any]) -> list[Any]:
+    """Return a new ASGI header list without governance headers (case-insensitive)."""
+    return [h for h in headers if bytes(h[0]).lower() not in _GOVERNANCE_HEADERS_BYTES]
+
+
+def _stripping_send(
+    send: Callable[[dict[str, Any]], Awaitable[None]],
+) -> Callable[[dict[str, Any]], Awaitable[None]]:
+    """Wrap ``send`` so app-supplied governance headers never reach the client."""
+
+    async def strip_send(message: dict[str, Any]) -> None:
+        if message.get("type") in _HEADER_MESSAGES and message.get("headers"):
+            message = {**message, "headers": _strip_asgi_headers(message["headers"])}
+        await send(message)
+
+    return strip_send
+
+
 def _validate_non_strict(engine: GovernanceEngine, text: str, *, agent_id: str) -> Any:
     """Validate text in non-strict mode via per-call override (no instance mutation)."""
     return engine.validate(text, agent_id=agent_id, strict=False)
+
+
+def _header_state(result: Any) -> str:
+    """Map a validation result to an X-Governance-Valid header value."""
+    return GOVERNANCE_VALID if getattr(result, "valid", False) is True else GOVERNANCE_INVALID
 
 
 class GovernanceASGIMiddleware:
@@ -148,7 +195,7 @@ class GovernanceASGIMiddleware:
         send: Callable[[dict[str, Any]], Awaitable[None]],
     ) -> None:
         if scope["type"] != "http":
-            await self.app(scope, receive, send)
+            await self.app(scope, receive, _stripping_send(send))
             return
 
         path = scope.get("path", "")
@@ -156,11 +203,11 @@ class GovernanceASGIMiddleware:
 
         # Skip configured paths
         if path in self.skip_paths:
-            await self.app(scope, receive, send)
+            await self.app(scope, receive, _stripping_send(send))
             return
 
         # For body methods, validate request body
-        governance_valid = True
+        governance_state = GOVERNANCE_UNCHECKED
         governance_violations: list[str] = []
 
         if method in BODY_METHODS:
@@ -169,7 +216,7 @@ class GovernanceASGIMiddleware:
 
             if body_chunks:
                 request_text = b"".join(body_chunks).decode("utf-8", errors="replace")
-                self._validate_text(request_text, f"{self.agent_id}:request")
+                governance_state = self._validate_text(request_text, f"{self.agent_id}:request")
 
             if self.validate_responses:
                 # We need to buffer response too
@@ -180,7 +227,7 @@ class GovernanceASGIMiddleware:
                         # Add governance headers
                         extra_headers = [
                             (b"x-governance-hash", self.constitution.hash.encode()),
-                            (b"x-governance-valid", str(governance_valid).lower().encode()),
+                            (b"x-governance-valid", governance_state.encode()),
                         ]
                         if governance_violations:
                             extra_headers.append(
@@ -190,7 +237,7 @@ class GovernanceASGIMiddleware:
                                 )
                             )
 
-                        existing = list(message.get("headers", []))
+                        existing = _strip_asgi_headers(message.get("headers", []))
                         existing.extend(extra_headers)
                         message = {**message, "headers": existing}
 
@@ -209,18 +256,18 @@ class GovernanceASGIMiddleware:
                     self._validate_output(response_text)
 
             else:
-                await self.app(scope, replay_receive, send)
+                await self.app(scope, replay_receive, _stripping_send(send))
         else:
             # GET/HEAD/OPTIONS — just pass through with governance headers
             if self.validate_responses:
 
                 async def send_with_headers(message: dict[str, Any]) -> None:
                     if message["type"] == "http.response.start":
-                        existing = list(message.get("headers", []))
+                        existing = _strip_asgi_headers(message.get("headers", []))
                         existing.extend(
                             [
                                 (b"x-governance-hash", self.constitution.hash.encode()),
-                                (b"x-governance-valid", b"true"),
+                                (b"x-governance-valid", GOVERNANCE_UNCHECKED.encode()),
                             ]
                         )
                         message = {**message, "headers": existing}
@@ -228,10 +275,14 @@ class GovernanceASGIMiddleware:
 
                 await self.app(scope, receive, send_with_headers)
             else:
-                await self.app(scope, receive, send)
+                await self.app(scope, receive, _stripping_send(send))
 
-    def _validate_text(self, text: str, agent_id: str) -> None:
-        """Validate text, catching errors gracefully."""
+    def _validate_text(self, text: str, agent_id: str) -> str:
+        """Validate text and return the X-Governance-Valid value for it.
+
+        A blocking violation raises in strict mode. Any other failure is logged
+        and reported as unchecked, never as valid.
+        """
         try:
             # Try to parse as JSON and extract meaningful text
             try:
@@ -247,11 +298,12 @@ class GovernanceASGIMiddleware:
                 pass  # Use raw text
 
             if text.strip():
-                self.engine.validate(text, agent_id=agent_id)
+                return _header_state(self.engine.validate(text, agent_id=agent_id))
         except ConstitutionalViolationError:
             raise
         except Exception as e:
-            logger.debug("Governance middleware validation error: %s", e)
+            logger.warning("Governance middleware validation error: %s", e)
+        return GOVERNANCE_UNCHECKED
 
     def _validate_output(self, text: str) -> None:
         """Validate output text non-blocking."""
@@ -320,11 +372,18 @@ class GovernanceWSGIMiddleware:
         path = environ.get("PATH_INFO", "")
         method = environ.get("REQUEST_METHOD", "GET").upper()
 
-        # Skip configured paths
+        # Skip configured paths: no governance headers, and none from the app
         if path in self.skip_paths:
-            return self.app(environ, start_response)
+
+            def stripped_start_response(
+                status: str, headers: list[tuple[str, str]], *args: Any
+            ) -> Any:
+                return start_response(status, _strip_wsgi_headers(headers), *args)
+
+            return self.app(environ, stripped_start_response)
 
         # Validate request body for body methods
+        governance_state = GOVERNANCE_UNCHECKED
         if method in BODY_METHODS:
             content_length = int(environ.get("CONTENT_LENGTH", 0) or 0)
             if content_length > 0:
@@ -335,21 +394,25 @@ class GovernanceWSGIMiddleware:
                 try:
                     text = body.decode("utf-8", errors="replace")
                     if text.strip():
-                        _validate_non_strict(
-                            self.engine,
-                            text[:2000],
-                            agent_id=f"{self.agent_id}:request",
+                        governance_state = _header_state(
+                            _validate_non_strict(
+                                self.engine,
+                                text[:2000],
+                                agent_id=f"{self.agent_id}:request",
+                            )
                         )
                 except ConstitutionalViolationError:
                     raise
                 except Exception as e:
-                    logger.debug("WSGI governance validation error: %s", e)
+                    logger.warning("WSGI governance validation error: %s", e)
 
-        # Add governance headers to response
+        # Replace any governance headers from the app with ours. Build a new
+        # list: the app's list may be shared across requests.
         def governed_start_response(status: str, headers: list[tuple[str, str]], *args: Any) -> Any:
-            headers.append(("X-Governance-Hash", self.constitution.hash))
-            headers.append(("X-Governance-Valid", "true"))
-            return start_response(status, headers, *args)
+            governed = _strip_wsgi_headers(headers)
+            governed.append(("X-Governance-Hash", self.constitution.hash))
+            governed.append(("X-Governance-Valid", governance_state))
+            return start_response(status, governed, *args)
 
         return self.app(environ, governed_start_response)
 
