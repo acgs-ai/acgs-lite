@@ -52,7 +52,7 @@ jobs:
           if run.get("head_branch") != os.environ["TAG"]:
               raise SystemExit("candidate tag mismatch")
           PY
-      - uses: useblacksmith/checkout@v1
+      - uses: actions/checkout@v7
         with:
           ref: refs/tags/${{ inputs.tag }}
           fetch-depth: 0
