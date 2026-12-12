@@ -19,7 +19,7 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v7
+      - uses: useblacksmith/checkout@v1
         with:
           ref: ${{ inputs.source_ref }}
       - uses: actions/setup-python@v7
@@ -55,7 +55,7 @@ jobs:
             *) echo "Only main or version tags are eligible."; exit 1 ;;
           esac
           test "$SOURCE_REF" = "$GITHUB_REF"
-      - uses: actions/checkout@v7
+      - uses: useblacksmith/checkout@v1
         with:
           ref: ${{ inputs.source_ref }}
           fetch-depth: 0
