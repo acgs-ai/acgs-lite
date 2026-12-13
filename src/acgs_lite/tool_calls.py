@@ -35,7 +35,8 @@ from typing import Any
 
 from acgs_lite.constitution import Constitution, Rule
 from acgs_lite.constitution.rule import ViolationAction
-from acgs_lite.engine import GovernanceEngine, ValidationResult, normalize_for_matching
+from acgs_lite.engine import GovernanceEngine, ValidationResult
+from acgs_lite.engine.core import normalize_for_matching
 from acgs_lite.errors import ConstitutionalViolationError
 
 __all__ = [
