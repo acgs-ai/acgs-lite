@@ -38,8 +38,12 @@ def _require_federation_auth(
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
 ) -> None:
     expected_token = os.getenv("ACGS_FEDERATION_TOKEN")
-    if not expected_token:
-        return
+    if not expected_token or not expected_token.strip():
+        # Fail closed: a secret that is missing or failed to load must not open the routes.
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Federation is enabled but ACGS_FEDERATION_TOKEN is not configured",
+        )
 
     expected_value = f"Bearer {expected_token}"
     if authorization is None or not constant_time_compare(authorization, expected_value):

@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **BREAKING:** the federation router (`/v1/federation/*`) now answers `503`
+  on every route when `ACGS_FEDERATION_TOKEN` is unset, empty or
+  whitespace-only. Before, a missing token disabled authentication and the
+  routes were served to anyone. Deployments that set
+  `ACGS_FEDERATION_ENABLED` must also set `ACGS_FEDERATION_TOKEN`.
+
 - `GovernanceWSGIMiddleware` and `GovernanceASGIMiddleware` no longer send
   `X-Governance-Valid: true` on every response. The header now reports what
   request validation found:
