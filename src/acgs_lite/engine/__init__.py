@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     )
     from .bundle_binding import BundleAwareGovernanceEngine as BundleAwareGovernanceEngine
     from .core import GovernanceEngine as GovernanceEngine
+    from .core import normalize_for_matching as normalize_for_matching
     from .models import (
         CustomValidator as CustomValidator,
     )
@@ -62,6 +63,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "_NoopRecorder": ("audit_runtime", "_NoopRecorder"),
     "_dedup_violations": ("models", "_dedup_violations"),
     "_request_counter": ("audit_runtime", "_request_counter"),
+    "normalize_for_matching": ("core", "normalize_for_matching"),
 }
 
 _SUBMODULES = frozenset({"models", "types"})
@@ -90,6 +92,7 @@ __all__ = [
     "_NoopRecorder",
     "_dedup_violations",
     "_request_counter",
+    "normalize_for_matching",
 ]
 
 

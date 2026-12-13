@@ -25,8 +25,11 @@ from acgs_lite import (
     ValidationResult,
     ViolationAction,
 )
+from acgs_lite.constitution import _POSITIVE_VERBS_SET
+from acgs_lite.engine import GovernanceEngine, normalize_for_matching
 from acgs_lite.engine.models import Violation
 from acgs_lite.tool_calls import (
+    _NEUTRAL_ACTION_PREFIX,
     MAX_ARGUMENT_DEPTH,
     GovernanceDecision,
     ToolCallGovernor,
@@ -1210,3 +1213,115 @@ class TestHardeningRegressions:
         governor = ToolCallGovernor(_constitution(BLOCK), agent_id="agent")
         decision = governor.evaluate("exec", {"items": [{"a": "delete"}, {"b": "everything"}]})
         assert decision.verdict is Verdict.ALLOW
+
+
+# GovernanceEngine suppresses non-negative keyword matches when one of the leading words of the
+# text is a positive verb (``split()[:4]`` on the runtime-filtering path that conditional,
+# deprecated and time-bounded rules use; the first word on the hot path). ToolCallGovernor
+# prepends ``_NEUTRAL_ACTION_PREFIX`` so model-supplied text never occupies those words. These
+# tests pin that engine contract through the runtime-filtering path, which is dispatched before
+# any optional Rust backend. "wire transfer" is used because a keyword containing a negative verb
+# (such as "delete everything") is never suppressed and would not exercise the mechanism.
+_POSITIVE_VERBS = sorted(_POSITIVE_VERBS_SET)
+_PROD = {"env": "production"}
+WIRE_IN_PROD = Rule(
+    id="T-WIRE",
+    text="no wires in prod",
+    severity=Severity.CRITICAL,
+    keywords=["wire transfer"],
+    condition=_PROD,
+)
+
+
+class TestPositiveVerbEngineContract:
+    @staticmethod
+    def _governor(**kwargs: Any) -> ToolCallGovernor:
+        return ToolCallGovernor(
+            _constitution(WIRE_IN_PROD), agent_id="agent", context=_PROD, **kwargs
+        )
+
+    @staticmethod
+    def _assert_wire_denied(decision: GovernanceDecision) -> None:
+        assert decision.verdict is Verdict.DENY
+        assert decision.rule_ids == ("T-WIRE",)
+
+    def test_engine_positive_verb_set_is_not_empty(self) -> None:
+        assert len(_POSITIVE_VERBS) >= 10
+
+    @pytest.mark.parametrize("verb", _POSITIVE_VERBS)
+    def test_positive_verb_tool_name_is_denied(self, verb: str) -> None:
+        self._assert_wire_denied(self._governor().evaluate(verb, {"body": "wire transfer"}))
+
+    @pytest.mark.parametrize("verb", _POSITIVE_VERBS)
+    def test_positive_verb_first_argument_key_is_denied(self, verb: str) -> None:
+        governor = self._governor()
+        self._assert_wire_denied(governor.evaluate("search", {verb: "wire transfer"}))
+        # A key with a space puts the verb on the fourth word of the rendered text.
+        self._assert_wire_denied(governor.evaluate("search", {f"{verb} now": "wire transfer"}))
+
+    @pytest.mark.parametrize("verb", _POSITIVE_VERBS)
+    def test_positive_verb_first_word_of_first_argument_value_is_denied(self, verb: str) -> None:
+        decision = self._governor().evaluate("search", {"body": f"{verb} wire transfer"})
+        self._assert_wire_denied(decision)
+
+    @pytest.mark.parametrize("verb", _POSITIVE_VERBS)
+    def test_custom_formatter_opening_with_positive_verb_is_denied(self, verb: str) -> None:
+        governor = self._governor(tool_call_formatter=lambda _n, _a: f"{verb} wire transfer")
+        self._assert_wire_denied(governor.evaluate(verb, {}))
+
+    @pytest.mark.parametrize(
+        ("tool_name", "arguments", "formatter"),
+        [
+            ("run", {"body": "wire transfer"}, None),
+            ("search", {"run now": "wire transfer"}, None),
+            ("run", {}, lambda _n, _a: "run wire transfer"),
+        ],
+    )
+    def test_engine_suppresses_the_unprefixed_text_and_the_prefix_prevents_it(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        formatter: Any,
+    ) -> None:
+        governor = self._governor(tool_call_formatter=formatter)
+        action = (formatter or format_tool_call)(tool_name, arguments)
+        bare = governor._engine.validate(action, agent_id="agent", context=_PROD, strict=False)
+        assert bare.valid, (
+            "GovernanceEngine no longer suppresses a keyword match after a leading positive verb."
+            " Re-check whether _NEUTRAL_ACTION_PREFIX in acgs_lite.tool_calls is still needed"
+            " and update these contract tests."
+        )
+        shielded = governor._engine.validate(
+            _NEUTRAL_ACTION_PREFIX + action, agent_id="agent", context=_PROD, strict=False
+        )
+        assert not shielded.valid
+        assert [violation.rule_id for violation in shielded.violations] == ["T-WIRE"]
+        self._assert_wire_denied(governor.evaluate(tool_name, arguments))
+
+    def test_prefix_covers_the_engine_positive_verb_window(self) -> None:
+        engine = GovernanceEngine(_constitution(WIRE_IN_PROD), strict=False)
+        limit = 12
+        suppressed = [
+            fillers
+            for fillers in range(limit)
+            if engine.validate(
+                "x " * fillers + "run wire transfer", agent_id="agent", context=_PROD, strict=False
+            ).valid
+        ]
+        assert suppressed, "GovernanceEngine no longer suppresses after a leading positive verb."
+        window = len(suppressed)
+        assert suppressed == list(range(window)), "the inspected words are not a leading window"
+        assert window < limit
+        prefix_words = _NEUTRAL_ACTION_PREFIX.split()
+        assert len(prefix_words) >= window
+        # Each match variant computes its own signals, so the normalized prefix must hold too.
+        assert len(normalize_for_matching(_NEUTRAL_ACTION_PREFIX).split()) >= window
+        assert _POSITIVE_VERBS_SET.isdisjoint(word.lower() for word in prefix_words)
+
+
+def test_normalize_for_matching_is_exported_from_engine() -> None:
+    import acgs_lite.engine
+    from acgs_lite.engine import core
+
+    assert normalize_for_matching is core.normalize_for_matching
+    assert "normalize_for_matching" in acgs_lite.engine.__all__
