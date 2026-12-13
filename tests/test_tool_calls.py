@@ -1320,8 +1320,8 @@ class TestPositiveVerbEngineContract:
 
 
 def test_normalize_for_matching_is_exported_from_engine() -> None:
-    import acgs_lite.engine
+    from acgs_lite.engine import __all__ as engine_all
     from acgs_lite.engine import core
 
     assert normalize_for_matching is core.normalize_for_matching
-    assert "normalize_for_matching" in acgs_lite.engine.__all__
+    assert "normalize_for_matching" in engine_all
