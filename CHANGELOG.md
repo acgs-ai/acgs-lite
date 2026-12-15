@@ -41,6 +41,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `arguments`) to `GovernanceEngine.validate` so conditional rules apply. The module is not
   re-exported from the top-level `acgs_lite` package. See
   [Tool-Call Governance](https://github.com/acgs-ai/acgs-lite/blob/main/docs/api/tool_calls.md).
+- New tests pin the two `GovernanceEngine` behaviours that `acgs_lite.tool_calls`
+  relies on: the positive-verb suppression that the `ToolCallGovernor` neutral
+  prefix guards against, and the `normalize_for_matching` fold it imports from
+  `acgs_lite.engine.core`, including that the engine itself folds with that helper.
+  The tests are meant to fail when an engine change breaks either. No behaviour change.
 
 ### Fixed
 

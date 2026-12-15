@@ -25,8 +25,12 @@ from acgs_lite import (
     ValidationResult,
     ViolationAction,
 )
+from acgs_lite.constitution import _POSITIVE_VERBS_SET
+from acgs_lite.engine import GovernanceEngine
+from acgs_lite.engine.core import normalize_for_matching
 from acgs_lite.engine.models import Violation
 from acgs_lite.tool_calls import (
+    _NEUTRAL_ACTION_PREFIX,
     MAX_ARGUMENT_DEPTH,
     GovernanceDecision,
     ToolCallGovernor,
@@ -1210,3 +1214,234 @@ class TestHardeningRegressions:
         governor = ToolCallGovernor(_constitution(BLOCK), agent_id="agent")
         decision = governor.evaluate("exec", {"items": [{"a": "delete"}, {"b": "everything"}]})
         assert decision.verdict is Verdict.ALLOW
+
+
+# GovernanceEngine suppresses non-negative keyword matches when one of the leading words of the
+# text is a positive verb (``split()[:4]`` on the runtime-filtering path that conditional,
+# deprecated and time-bounded rules use; the first word on the hot path). ToolCallGovernor
+# prepends ``_NEUTRAL_ACTION_PREFIX`` so model-supplied text never occupies those words. These
+# tests pin that engine contract through the runtime-filtering path, which is dispatched before
+# any optional Rust backend. "wire transfer" is used because a keyword containing a negative verb
+# (such as "delete everything") is never suppressed and would not exercise the mechanism.
+_POSITIVE_VERBS = sorted(_POSITIVE_VERBS_SET)
+_PROD = {"env": "production"}
+WIRE_IN_PROD = Rule(
+    id="T-WIRE",
+    text="no wires in prod",
+    severity=Severity.CRITICAL,
+    keywords=["wire transfer"],
+    condition=_PROD,
+)
+
+WIRE_ANYWHERE = Rule(
+    id="T-WIRE-ANY",
+    text="no wires",
+    severity=Severity.CRITICAL,
+    keywords=["wire transfer"],
+)
+
+
+class TestPositiveVerbEngineContract:
+    @staticmethod
+    def _governor(**kwargs: Any) -> ToolCallGovernor:
+        return ToolCallGovernor(
+            _constitution(WIRE_IN_PROD), agent_id="agent", context=_PROD, **kwargs
+        )
+
+    @staticmethod
+    def _assert_wire_denied(decision: GovernanceDecision) -> None:
+        assert decision.verdict is Verdict.DENY
+        assert decision.rule_ids == ("T-WIRE",)
+
+    def test_engine_positive_verb_set_is_not_empty(self) -> None:
+        assert len(_POSITIVE_VERBS) >= 10
+
+    @pytest.mark.parametrize("verb", _POSITIVE_VERBS)
+    def test_positive_verb_tool_name_is_denied(self, verb: str) -> None:
+        self._assert_wire_denied(self._governor().evaluate(verb, {"body": "wire transfer"}))
+
+    @pytest.mark.parametrize("verb", _POSITIVE_VERBS)
+    def test_positive_verb_first_argument_key_is_denied(self, verb: str) -> None:
+        governor = self._governor()
+        self._assert_wire_denied(governor.evaluate("search", {verb: "wire transfer"}))
+        # A key with a space puts the verb on the fourth word of the rendered text.
+        self._assert_wire_denied(governor.evaluate("search", {f"{verb} now": "wire transfer"}))
+
+    @pytest.mark.parametrize("verb", _POSITIVE_VERBS)
+    def test_positive_verb_first_word_of_first_argument_value_is_denied(self, verb: str) -> None:
+        decision = self._governor().evaluate("search", {"body": f"{verb} wire transfer"})
+        self._assert_wire_denied(decision)
+
+    @pytest.mark.parametrize("verb", _POSITIVE_VERBS)
+    def test_custom_formatter_opening_with_positive_verb_is_denied(self, verb: str) -> None:
+        governor = self._governor(tool_call_formatter=lambda _n, _a: f"{verb} wire transfer")
+        self._assert_wire_denied(governor.evaluate(verb, {}))
+
+    @pytest.mark.parametrize(
+        ("tool_name", "arguments", "formatter"),
+        [
+            ("run", {"body": "wire transfer"}, None),
+            ("search", {"run now": "wire transfer"}, None),
+            ("run", {}, lambda _n, _a: "run wire transfer"),
+        ],
+    )
+    def test_engine_suppresses_the_unprefixed_text_and_the_prefix_prevents_it(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        formatter: Any,
+    ) -> None:
+        governor = self._governor(tool_call_formatter=formatter)
+        action = (formatter or format_tool_call)(tool_name, arguments)
+        bare = governor._engine.validate(action, agent_id="agent", context=_PROD, strict=False)
+        assert bare.valid, (
+            "GovernanceEngine no longer suppresses a keyword match after a leading positive verb."
+            " Re-check whether _NEUTRAL_ACTION_PREFIX in acgs_lite.tool_calls is still needed"
+            " and update these contract tests."
+        )
+        shielded = governor._engine.validate(
+            _NEUTRAL_ACTION_PREFIX + action, agent_id="agent", context=_PROD, strict=False
+        )
+        assert not shielded.valid
+        assert [violation.rule_id for violation in shielded.violations] == ["T-WIRE"]
+        self._assert_wire_denied(governor.evaluate(tool_name, arguments))
+
+    @pytest.mark.parametrize("verb", _POSITIVE_VERBS)
+    def test_positive_verb_tool_name_is_denied_for_a_rule_without_condition(
+        self, verb: str
+    ) -> None:
+        # No condition and no context: the engine takes its other matching path, which has
+        # its own leading-verb check.
+        governor = ToolCallGovernor(_constitution(WIRE_ANYWHERE), agent_id="agent")
+        for arguments in ({"body": "wire transfer"}, {verb: "wire transfer"}):
+            decision = governor.evaluate(verb, arguments)
+            assert decision.verdict is Verdict.DENY
+            assert decision.rule_ids == ("T-WIRE-ANY",)
+
+    def test_prefix_covers_the_engine_positive_verb_window(self) -> None:
+        engine = GovernanceEngine(_constitution(WIRE_IN_PROD), strict=False)
+        limit = 12
+        suppressed = [
+            fillers
+            for fillers in range(limit)
+            if engine.validate(
+                "x " * fillers + "run wire transfer", agent_id="agent", context=_PROD, strict=False
+            ).valid
+        ]
+        assert suppressed, "GovernanceEngine no longer suppresses after a leading positive verb."
+        window = len(suppressed)
+        assert suppressed == list(range(window)), "the inspected words are not a leading window"
+        assert window < limit
+        prefix_words = _NEUTRAL_ACTION_PREFIX.split()
+        assert len(prefix_words) >= window
+        # Each match variant computes its own signals, so the normalized prefix must hold too.
+        assert len(normalize_for_matching(_NEUTRAL_ACTION_PREFIX).split()) >= window
+        assert _POSITIVE_VERBS_SET.isdisjoint(word.lower() for word in prefix_words)
+
+
+class TestNormalizeForMatchingContract:
+    """``acgs_lite.tool_calls`` imports ``normalize_for_matching`` from ``acgs_lite.engine.core``.
+
+    That module declares no stable surface, so these tests pin what the evaluator relies on:
+    the helper stays importable from there, it is the fold the engine itself matches with,
+    and it keeps the properties the argument readings are built on.
+    """
+
+    def test_tool_calls_uses_the_engine_core_helper(self) -> None:
+        from acgs_lite import tool_calls
+        from acgs_lite.engine import core
+
+        assert tool_calls.normalize_for_matching is core.normalize_for_matching
+
+    @pytest.mark.parametrize(
+        ("raw", "folded"),
+        [
+            ("wire transfer", "wire transfer"),
+            ("\uff57\uff49\uff52\uff45 transfer", "wire transfer"),  # fullwidth, NFKC
+            ("wi\u200bre trans\u00adfer", "wire transfer"),  # zero-width space, soft hyphen
+            ("wi\u202ere transfer", "wire transfer"),  # bidi override
+            ("wi\ufe0fre transfer", "wire transfer"),  # variation selector
+            ("wi\u034fre transfer", "wire transfer"),  # combining grapheme joiner
+            ("wi\x00re trans\x7ffer", "wire transfer"),  # NUL, DEL
+            ("wire\ttransfer\nnow\r", "wire\ttransfer\nnow\r"),  # kept whitespace
+            ("caf\u00e9", "caf\u00e9"),  # accents are not folded
+        ],
+    )
+    def test_fold_the_evaluator_relies_on(self, raw: str, folded: str) -> None:
+        assert normalize_for_matching(raw) == folded
+
+    @pytest.mark.parametrize(
+        "raw",
+        ["\uff57\uff49\uff52\uff45 transfer", "wi\u202ere transfer", "wi\x00re trans\x7ffer"],
+    )
+    def test_fold_is_idempotent(self, raw: str) -> None:
+        once = normalize_for_matching(raw)
+        assert normalize_for_matching(once) == once
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "\uff57\uff49\uff52\uff45 transfer",
+            "wi\u202ere transfer",
+            "wi\ufe0fre transfer",
+            "wi\x00re trans\x7ffer",
+        ],
+    )
+    def test_engine_matches_on_the_same_fold(self, raw: str) -> None:
+        engine = GovernanceEngine(_constitution(WIRE_IN_PROD), strict=False)
+        for text in (raw, normalize_for_matching(raw)):
+            result = engine.validate(
+                _NEUTRAL_ACTION_PREFIX + text, agent_id="agent", context=_PROD, strict=False
+            )
+            assert [violation.rule_id for violation in result.violations] == ["T-WIRE"]
+
+    @pytest.mark.parametrize(
+        ("rule", "context"),
+        [(WIRE_IN_PROD, _PROD), (WIRE_ANYWHERE, None)],
+        ids=["rule-with-condition", "rule-without-condition"],
+    )
+    def test_engine_calls_the_helper_to_fold_what_it_matches(
+        self, monkeypatch: pytest.MonkeyPatch, rule: Rule, context: dict[str, Any] | None
+    ) -> None:
+        from acgs_lite.engine import core
+
+        seen: list[str] = []
+        original = core.normalize_for_matching
+
+        def spy(text: str) -> str:
+            seen.append(text)
+            return original(text)
+
+        monkeypatch.setattr(core, "normalize_for_matching", spy)
+        engine = GovernanceEngine(_constitution(rule), strict=False)
+        action = _NEUTRAL_ACTION_PREFIX + "wi\u034fre transfer"
+        result = engine.validate(action, agent_id="agent", context=context, strict=False)
+        assert [violation.rule_id for violation in result.violations] == [rule.id]
+        assert action in seen, (
+            "GovernanceEngine no longer folds the action with engine.core.normalize_for_matching."
+            " acgs_lite.tool_calls uses that helper to predict what the engine sees; re-check it."
+        )
+
+    def test_every_hidden_character_is_folded_away_and_still_denied(self) -> None:
+        from acgs_lite.engine import core
+
+        hidden = [
+            char
+            for char in map(chr, range(sys.maxunicode + 1))
+            if char not in "\t\n\r" and core._is_hidden_char(char)
+        ]
+        assert len(hidden) > 100
+        not_folded = [
+            f"U+{ord(char):04X}"
+            for char in hidden
+            if normalize_for_matching(f"wi{char}re transfer") != "wire transfer"
+        ]
+        assert not_folded == []
+        governor = ToolCallGovernor(_constitution(WIRE_IN_PROD), agent_id="agent", context=_PROD)
+        allowed = [
+            f"U+{ord(char):04X}"
+            for char in hidden
+            if governor.evaluate("search", {"body": f"wi{char}re transfer"}).verdict
+            is not Verdict.DENY
+        ]
+        assert allowed == []
