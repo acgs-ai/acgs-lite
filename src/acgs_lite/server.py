@@ -313,7 +313,6 @@ def create_governance_app(
     audit_store: _AuditStoreLike | None = None,
     audit_db_path: str | Path = "acgs_audit.db",
     include_openshell_governance: bool = True,
-    include_openshell_experimental: bool | None = None,
     openshell_observability_hook: GovernanceStateObservabilityHook | None = None,
     enable_external_acgs_audit_store: bool = False,
     openshell_state_backend: GovernanceStateBackend | None = None,
@@ -357,8 +356,6 @@ def create_governance_app(
     Set ``enable_external_acgs_audit_store=True`` to opt into trying the
     compatibility-layer store ``acgs.audit_sqlite.SQLiteAuditStore(audit_db_path)``
     when the external ``acgs`` package is installed.
-
-    ``include_openshell_experimental`` is kept as a compatibility alias.
 
     Set ``include_lifecycle=True`` (or set the ``ACGS_LIFECYCLE_ENABLED``
     environment variable) to mount the constitution lifecycle router at
@@ -813,9 +810,6 @@ def create_governance_app(
             "audit_entry_count": _audit_count(),
             "audit_chain_valid": _audit_chain_valid(),
         }
-
-    if include_openshell_experimental is not None:
-        include_openshell_governance = include_openshell_experimental
 
     if include_openshell_governance:
         state_backend = openshell_state_backend
