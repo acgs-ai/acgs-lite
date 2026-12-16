@@ -101,6 +101,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Errors raised while validating a request body are now logged at `WARNING`
   instead of `DEBUG` in both middlewares.
 
+### Removed
+
+- `create_governance_app(include_openshell_experimental=...)`. The OpenShell
+  governance router left its experimental opt-in when it became the stable
+  `/governance` router, mounted by default, and the old flag only remained as an
+  alias. Use `include_openshell_governance` instead.
+
 ## [4.2.0] - 2026-11-28
 
 ### Added

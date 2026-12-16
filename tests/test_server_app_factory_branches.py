@@ -302,8 +302,8 @@ def test_cdp_certificate_import_guard_returns_503(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.unit
-def test_openshell_experimental_flag_disables_router() -> None:
-    disabled = TestClient(create_governance_app(include_openshell_experimental=False, api_key=KEY))
+def test_openshell_governance_flag_disables_router() -> None:
+    disabled = TestClient(create_governance_app(include_openshell_governance=False, api_key=KEY))
     enabled_app = create_governance_app(api_key=KEY)
 
     resp = disabled.post(
